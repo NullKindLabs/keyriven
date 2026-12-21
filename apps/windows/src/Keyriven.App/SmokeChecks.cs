@@ -90,6 +90,33 @@ internal static class SmokeChecks
                     && blocked.Results.All(row => !row.Actionable),
                 blocked.Results.FirstOrDefault()?.Title ?? "no result");
 
+            var aiRouting = core.Search("? what is 2+2", now: 1_760_000_000);
+            var aiBare = core.Search("?", now: 1_760_000_000);
+            Check(
+                "core_ai_routing",
+                aiRouting.Mode == "ai"
+                    && aiRouting.FileQuery is null
+                    && aiRouting.Results.Count == 1
+                    && aiRouting.Results[0].Kind == "ai"
+                    && aiRouting.Results[0].Action == "ask_ai"
+                    && aiRouting.Results[0].Actionable
+                    && aiRouting.Results[0].Value == "what is 2+2"
+                    && aiBare.Mode == "hint"
+                    && aiBare.Results.All(row => !row.Actionable),
+                aiRouting.Results.FirstOrDefault()?.Title ?? "no result");
+
+            var aiDefaults = KeyrivenAi.Defaults();
+            var aiPrepared = KeyrivenAi.Prepare("? what is 2+2?", aiDefaults.BaseUrl, aiDefaults.Model);
+            var aiAnswer = KeyrivenAi.ParseResponse(
+                "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"  Mock answer: 4  \"}}]}");
+            Check(
+                "ai_prepare_parse_offline",
+                aiPrepared.Endpoint == aiDefaults.BaseUrl + "/chat/completions"
+                    && aiPrepared.BodyJson.Contains(aiDefaults.Model, StringComparison.Ordinal)
+                    && aiPrepared.BodyJson.Contains("what is 2+2?", StringComparison.Ordinal)
+                    && aiAnswer == "Mock answer: 4",
+                aiPrepared.Endpoint);
+
             var ranked = core.Search("calc", now: 1_760_000_000);
             Check(
                 "core_app_ranking",

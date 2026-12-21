@@ -26,6 +26,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingMonitorRequest = false
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        // Capture AI environment configuration now and remove secret env vars
+        // from this process so child processes (e.g. Monitor SSH) never inherit them.
+        AiRuntimeEnvironment.prepare()
         toggleObserver = DistributedNotificationCenter.default().addObserver(
             forName: SingleInstance.toggleNotification,
             object: nil,

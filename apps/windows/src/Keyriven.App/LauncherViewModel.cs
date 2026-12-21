@@ -161,6 +161,72 @@ public sealed class LauncherViewModel : INotifyPropertyChanged
         FooterHint = "Esc Close";
     }
 
+    public void ShowAiPending()
+    {
+        ApplyLocalRows(new CoreResult
+        {
+            Id = "ai:pending",
+            Kind = "hint",
+            Title = "Asking AI provider…",
+            Subtitle = "Waiting for your configured provider",
+            Action = "none",
+            Value = string.Empty,
+            IconRef = string.Empty,
+            Actionable = false,
+        });
+    }
+
+    public void ShowAiAnswer(string answer)
+    {
+        ApplyLocalRows(new CoreResult
+        {
+            Id = "ai:answer",
+            Kind = "ai",
+            Title = "AI answer",
+            Subtitle = DisplaySnippet(answer),
+            Action = "copy",
+            Value = answer,
+            IconRef = "symbol:questionmark",
+            Actionable = true,
+        });
+    }
+
+    public void ShowAiFailure(string message)
+    {
+        ApplyLocalRows(new CoreResult
+        {
+            Id = "ai:error",
+            Kind = "hint",
+            Title = "AI request failed",
+            Subtitle = message,
+            Action = "none",
+            Value = string.Empty,
+            IconRef = string.Empty,
+            Actionable = false,
+        });
+    }
+
+    private void ApplyLocalRows(params CoreResult[] rows)
+    {
+        _results = rows.ToList();
+        var target = _results.FindIndex(row => row.Actionable);
+        _selectedIndex = target >= 0 ? target : 0;
+        Rows = BuildRows(_results);
+        OnPropertyChanged(nameof(SelectedIndex));
+        UpdateFooter();
+    }
+
+    private static string DisplaySnippet(string text)
+    {
+        var collapsed = string.Join(" ", text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        const int limit = 280;
+        if (collapsed.Length <= limit)
+        {
+            return collapsed;
+        }
+        return collapsed[..limit] + "…";
+    }
+
     public void MoveSelection(int delta)
     {
         var actionable = new List<int>();
@@ -293,6 +359,7 @@ public sealed class LauncherViewModel : INotifyPropertyChanged
             var glyph = result.Kind switch
             {
                 "calculator" => "=",
+                "ai" => "?",
                 "hint" => "i",
                 _ => string.Empty,
             };
@@ -335,6 +402,7 @@ public sealed class LauncherViewModel : INotifyPropertyChanged
             {
                 "launch_app" => "Enter Open app",
                 "open_file" => "Enter Open file",
+                "ask_ai" => "Enter Ask AI",
                 "copy" => "Enter Copy result",
                 _ => string.Empty,
             };

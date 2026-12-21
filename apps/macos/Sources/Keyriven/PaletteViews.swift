@@ -220,7 +220,8 @@ final class ResultRowView: NSView {
         isSelectedRow = selected && result.actionable
         accentBar.isHidden = !isSelectedRow
 
-        let isSymbol = result.resultKind == .calculator || result.resultKind == .hint
+        let isSymbol = result.resultKind == .calculator || result.resultKind == .ai
+            || result.resultKind == .hint
             || result.iconRef == NativeApp.monitorCommandIconRef
         iconView.contentTintColor = isSymbol ? PaletteTheme.accent : nil
         let accessibleLabel = result.subtitle.isEmpty
@@ -248,7 +249,8 @@ final class ResultRowView: NSView {
             if result != nil {
                 titleLabel.textColor = PaletteTheme.primaryText
                 subtitleLabel.textColor = PaletteTheme.secondaryText
-                let isSymbol = result?.resultKind == .calculator || result?.resultKind == .hint
+                let isSymbol = result?.resultKind == .calculator || result?.resultKind == .ai
+                    || result?.resultKind == .hint
                     || result?.iconRef == NativeApp.monitorCommandIconRef
                 iconView.contentTintColor = isSymbol ? PaletteTheme.accent : nil
             }
@@ -280,6 +282,8 @@ final class ResultRowView: NSView {
             return "Press Return to open this application."
         case .openFile:
             return "Press Return to open this file."
+        case .askAi:
+            return "Press Return to ask your configured AI provider."
         case .copy:
             return "Press Return to copy this result."
         case .none:

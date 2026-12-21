@@ -91,7 +91,13 @@ choose "More info" -> "Run anyway" only if you trust the source.
 
 Run Keyriven.exe. It stays resident in the notification area. The footer shows
 the active global shortcut (Ctrl+Space when available, otherwise a fallback).
-Right-click the tray icon to open or exit; Ctrl+Q also exits while open.
+Right-click the tray icon to open, open Settings, or exit; Ctrl+Q also exits
+while open.
+
+Optional BYOK AI: type ? question and press Enter to ask your own
+OpenAI-compatible provider. Configure endpoint/model and a securely stored key
+via tray Settings... or Ctrl+, (or set KEYRIVEN_AI_API_KEY). Local search stays
+offline; no key or query is logged or written to plaintext settings.
 "@
 [System.IO.File]::WriteAllText((Join-Path $StageDir "README.txt"), $Readme + "`n", (New-Object System.Text.UTF8Encoding($false)))
 

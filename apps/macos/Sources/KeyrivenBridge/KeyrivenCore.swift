@@ -60,12 +60,14 @@ public enum CoreResultKind: String {
     case app
     case file
     case calculator
+    case ai
     case hint
 }
 
 public enum CoreAction: String {
     case launchApp = "launch_app"
     case openFile = "open_file"
+    case askAi = "ask_ai"
     case copy
     case none
 }
@@ -125,6 +127,123 @@ public struct CoreSearchResponse: Codable, Equatable {
 
     public var isError: Bool {
         mode == "error" || error != nil
+    }
+}
+
+/// Portable BYOK AI defaults returned by the shared Rust core.
+public struct CoreAiDefaults: Codable, Equatable {
+    public var baseUrl: String
+    public var model: String
+}
+
+/// Prepared AI request from the shared Rust core. The API key is never part
+/// of this payload; native clients attach it only to the configured endpoint.
+public struct CoreAiPrepared: Codable, Equatable {
+    public var question: String
+    public var endpoint: String
+    public var bodyJson: String
+}
+
+/// Readable error produced by the portable AI helpers. Messages never contain
+/// the API key, the question or the provider response body.
+public struct KeyrivenAiFailure: Error, LocalizedError, Equatable {
+    public let message: String
+
+    public init(_ message: String) {
+        self.message = message
+    }
+
+    public var errorDescription: String? {
+        message
+    }
+}
+
+private struct AiDefaultsEnvelope: Decodable {
+    let ok: Bool
+    let baseUrl: String?
+    let model: String?
+    let error: String?
+}
+
+private struct AiPreparedEnvelope: Decodable {
+    let ok: Bool
+    let question: String?
+    let endpoint: String?
+    let bodyJson: String?
+    let error: String?
+}
+
+private struct AiAnswerEnvelope: Decodable {
+    let ok: Bool
+    let answer: String?
+    let error: String?
+}
+
+private struct AiPreparePayload: Encodable {
+    let query: String
+    let baseUrl: String
+    let model: String
+}
+
+/// Portable BYOK AI shaping exposed by the shared Rust core. No network I/O
+/// and no API key ever enter the core; native code performs the async request.
+public enum KeyrivenAi {
+    public static func defaults() throws -> CoreAiDefaults {
+        guard let raw = keyriven_core_ai_defaults() else {
+            throw KeyrivenAiFailure("AI defaults are unavailable from the shared core")
+        }
+        defer { keyriven_core_string_free(raw) }
+        guard let envelope = try? JSONDecoder().decode(
+            AiDefaultsEnvelope.self,
+            from: Data(String(cString: raw).utf8)
+        ), envelope.ok, let baseUrl = envelope.baseUrl, let model = envelope.model else {
+            throw KeyrivenAiFailure("AI defaults are unavailable from the shared core")
+        }
+        return CoreAiDefaults(baseUrl: baseUrl, model: model)
+    }
+
+    public static func prepare(query: String, baseUrl: String, model: String) throws -> CoreAiPrepared {
+        let payload = AiPreparePayload(query: query, baseUrl: baseUrl, model: model)
+        guard let data = try? JSONEncoder().encode(payload),
+              let json = String(data: data, encoding: .utf8)
+        else {
+            throw KeyrivenAiFailure("AI request could not be encoded")
+        }
+        guard let raw = json.withCString({ keyriven_core_ai_prepare($0) }) else {
+            throw KeyrivenAiFailure("AI request could not be prepared")
+        }
+        defer { keyriven_core_string_free(raw) }
+        guard let envelope = try? JSONDecoder().decode(
+            AiPreparedEnvelope.self,
+            from: Data(String(cString: raw).utf8)
+        ) else {
+            throw KeyrivenAiFailure("AI request could not be prepared")
+        }
+        guard envelope.ok,
+              let question = envelope.question,
+              let endpoint = envelope.endpoint,
+              let bodyJson = envelope.bodyJson
+        else {
+            throw KeyrivenAiFailure(envelope.error ?? "AI request could not be prepared")
+        }
+        return CoreAiPrepared(question: question, endpoint: endpoint, bodyJson: bodyJson)
+    }
+
+    public static func parseResponse(_ body: String) throws -> String {
+        guard let raw = body.withCString({ keyriven_core_ai_parse_response($0) }) else {
+            throw KeyrivenAiFailure("Unexpected AI response")
+        }
+        defer { keyriven_core_string_free(raw) }
+        guard let envelope = try? JSONDecoder().decode(
+            AiAnswerEnvelope.self,
+            from: Data(String(cString: raw).utf8)
+        ) else {
+            throw KeyrivenAiFailure("Unexpected AI response")
+        }
+        guard envelope.ok, let answer = envelope.answer else {
+            throw KeyrivenAiFailure(envelope.error ?? "Unexpected AI response")
+        }
+        return answer
     }
 }
 

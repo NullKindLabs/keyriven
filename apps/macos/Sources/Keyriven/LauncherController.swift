@@ -14,6 +14,17 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
     private let footerHintLabel = NSTextField(labelWithString: "")
     private let shortcutLabel = NSTextField(labelWithString: "")
     private let fileSearch: FileSearching
+    private let aiClient: AiRequesting
+    private let aiSecrets: AiSecretStoring
+    private let aiSettings: AiSettingsStore
+    private let aiEnvironment: () -> [String: String]
+
+    private enum AiDisplayState {
+        case idle
+        case pending(UInt64, String)
+        case answer(UInt64, String, String)
+        case failure(UInt64, String, String)
+    }
 
     /// Invoked when the built-in "Keyriven Monitor" launcher command is chosen.
     var onOpenMonitor: (() -> Void)?
@@ -30,14 +41,25 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
     private var suppressTextChanges = false
     private var alertActive = false
     private var localKeyMonitor: Any?
+    private var aiTracker = AiRequestTracker()
+    private var aiTask: AiCancellable?
+    private var aiState: AiDisplayState = .idle
 
     init(
         core: KeyrivenCore,
         apps: [NativeApp],
-        fileSearch: FileSearching = SpotlightSearch()
+        fileSearch: FileSearching = SpotlightSearch(),
+        aiClient: AiRequesting? = nil,
+        aiSecrets: AiSecretStoring = KeychainAiSecretStore(),
+        aiSettings: AiSettingsStore = AiSettingsStore(),
+        aiEnvironment: @escaping () -> [String: String] = { AiRuntimeEnvironment.values }
     ) {
         self.core = core
         self.fileSearch = fileSearch
+        self.aiClient = aiClient ?? AiClient()
+        self.aiSecrets = aiSecrets
+        self.aiSettings = aiSettings
+        self.aiEnvironment = aiEnvironment
         let catalog = LauncherController.catalogWithMonitorCommand(apps)
         self.apps = catalog
         let paletteWindow = PaletteWindow(
@@ -78,6 +100,7 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
         }
         fileDebounce?.cancel()
         fileSearch.cancel()
+        aiTask?.cancel()
     }
 
     // MARK: - Construction
@@ -390,6 +413,7 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
     func hidePalette() {
         guard window.isVisible else { return }
         cancelFileSearch()
+        invalidateAi()
         window.orderOut(nil)
         suppressTextChanges = true
         searchField.stringValue = ""
@@ -401,6 +425,7 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
 
     func shutdown() {
         cancelFileSearch()
+        invalidateAi()
         if let monitor = localKeyMonitor {
             NSEvent.removeMonitor(monitor)
             localKeyMonitor = nil
@@ -465,6 +490,7 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
 
     private func refreshForCurrentQuery(preservingSelection: Bool) {
         cancelFileSearch()
+        invalidateAi()
         let query = searchField.stringValue
         let previousSelectionID = preservingSelection ? selectedResult?.id : nil
         do {
@@ -612,6 +638,140 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
         return tail.isEmpty ? "File" : "File · \(tail)"
     }
 
+    // MARK: - BYOK AI (explicit submission only)
+
+    var isAiPendingForTesting: Bool {
+        aiTracker.isPending
+    }
+
+    private func invalidateAi() {
+        aiTracker.invalidate()
+        aiTask?.cancel()
+        aiTask = nil
+        aiState = .idle
+    }
+
+    private func submitAi(question: String) {
+        guard !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            renderAiFailure("Type a question after '?', then press Enter")
+            return
+        }
+        guard !aiTracker.isPending else { return }
+        let submittedText = searchField.stringValue
+        let query = submittedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard query.hasPrefix("?") else {
+            return
+        }
+        let config = AiConfigResolver.resolve(
+            settings: aiSettings.load(),
+            secretStore: aiSecrets,
+            environment: aiEnvironment()
+        )
+        guard config.apiKey != nil else {
+            aiState = .failure(0, submittedText, AiConfigResolver.missingKeyMessage)
+            renderAiFailure(AiConfigResolver.missingKeyMessage)
+            return
+        }
+        let generation = aiTracker.begin()
+        aiState = .pending(generation, submittedText)
+        renderAiPending()
+        aiTask = aiClient.ask(query: query, config: config) { [weak self] result in
+            guard let self = self else { return }
+            self.finishAi(generation: generation, query: submittedText, result: result)
+        }
+    }
+
+    private func finishAi(
+        generation: UInt64,
+        query: String,
+        result: Result<String, KeyrivenAiFailure>
+    ) {
+        guard aiTracker.complete(generation) else { return }
+        guard case .pending(let pendingGeneration, let pendingQuery) = aiState,
+              pendingGeneration == generation,
+              pendingQuery == query,
+              searchField.stringValue == query
+        else {
+            return
+        }
+        aiTask = nil
+        switch result {
+        case .success(let answer):
+            aiState = .answer(generation, query, answer)
+            renderAiAnswer(answer)
+        case .failure(let failure):
+            aiState = .failure(generation, query, failure.message)
+            renderAiFailure(failure.message)
+        }
+    }
+
+    private func renderAiPending() {
+        renderLocalRows([
+            CoreResult(
+                id: "ai:pending",
+                kind: "hint",
+                title: "Asking AI provider…",
+                subtitle: "Waiting for your configured provider",
+                action: "none",
+                value: "",
+                iconRef: "",
+                score: 0,
+                actionable: false
+            ),
+        ])
+    }
+
+    private func renderAiAnswer(_ answer: String) {
+        renderLocalRows([
+            CoreResult(
+                id: "ai:answer",
+                kind: "ai",
+                title: "AI answer",
+                subtitle: Self.displaySnippet(answer),
+                action: "copy",
+                value: answer,
+                iconRef: "symbol:questionmark",
+                score: 0,
+                actionable: true
+            ),
+        ])
+    }
+
+    private func renderAiFailure(_ message: String) {
+        renderLocalRows([
+            CoreResult(
+                id: "ai:error",
+                kind: "hint",
+                title: "AI request failed",
+                subtitle: message,
+                action: "none",
+                value: "",
+                iconRef: "",
+                score: 0,
+                actionable: false
+            ),
+        ])
+    }
+
+    private func renderLocalRows(_ rows: [CoreResult]) {
+        results = rows
+        let actionableIndices = results.indices.filter { results[$0].actionable }
+        selectedIndex = actionableIndices.first ?? 0
+        applyRows()
+        updateFooter()
+    }
+
+    private static func displaySnippet(_ text: String) -> String {
+        let collapsed = text
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+        let limit = 280
+        if collapsed.count <= limit {
+            return collapsed
+        }
+        return String(collapsed.prefix(limit)) + "…"
+    }
+
     // MARK: - Selection, footer and activation
 
     private var selectedResult: CoreResult? {
@@ -670,6 +830,8 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
                     add("↵", "Open app")
                 case .openFile:
                     add("↵", "Open file")
+                case .askAi:
+                    add("↵", "Ask AI")
                 case .copy:
                     add("↵", "Copy result")
                 case .none:
@@ -727,6 +889,8 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
             } else {
                 presentOpenFailure(for: result)
             }
+        case .askAi:
+            submitAi(question: result.value)
         case .copy:
             SystemIntegration.copyToClipboard(result.value)
             hidePalette()

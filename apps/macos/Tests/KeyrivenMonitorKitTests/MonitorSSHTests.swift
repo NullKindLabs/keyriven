@@ -57,6 +57,19 @@ final class MonitorSSHTests: XCTestCase {
         return (captured, Date().timeIntervalSince(started))
     }
 
+    func testChildEnvironmentStripsAiSecrets() {
+        let sanitized = MonitorSSH.sanitizedEnvironment([
+            "PATH": "/usr/bin",
+            "HOME": "/tmp",
+            "KEYRIVEN_AI_API_KEY": "secret-one",
+            "OPENAI_API_KEY": "secret-two",
+        ])
+        XCTAssertEqual(sanitized["PATH"], "/usr/bin")
+        XCTAssertEqual(sanitized["HOME"], "/tmp")
+        XCTAssertNil(sanitized["KEYRIVEN_AI_API_KEY"])
+        XCTAssertNil(sanitized["OPENAI_API_KEY"])
+    }
+
     private func host(_ alias: String = "workstation-alias", command: String = "keyriven-monitor") -> MonitorHostConfig {
         MonitorHostConfig(id: "workstation", name: "Workstation", sshAlias: alias, remoteCommand: command)
     }

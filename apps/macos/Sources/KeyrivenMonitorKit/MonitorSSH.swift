@@ -94,6 +94,17 @@ public enum MonitorSSHValidation {
 /// aliases, ProxyJump and Tailscale/LAN addresses.
 public enum MonitorSSH {
     public static let defaultSSHPath = "/usr/bin/ssh"
+    public static let secretEnvironmentNames: Set<String> = [
+        "KEYRIVEN_AI_API_KEY",
+        "OPENAI_API_KEY",
+    ]
+
+    /// Child processes must never inherit AI API keys from Keyriven's own environment.
+    public static func sanitizedEnvironment(
+        _ environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: String] {
+        environment.filter { !secretEnvironmentNames.contains($0.key) }
+    }
 
     public static func arguments(
         alias: String,
@@ -148,6 +159,7 @@ public final class MonitorSSHTransport: MonitorTransport {
         let timeout = max(2, min(30, timeoutSeconds))
         let process = Process()
         process.executableURL = URL(fileURLWithPath: sshPath)
+        process.environment = MonitorSSH.sanitizedEnvironment()
         process.arguments = MonitorSSH.arguments(
             alias: host.sshAlias,
             remoteCommand: host.remoteCommand,

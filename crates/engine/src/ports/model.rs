@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 pub const KIND_APP: &str = "app";
 pub const KIND_FILE: &str = "file";
 pub const KIND_CALCULATOR: &str = "calculator";
+pub const KIND_AI: &str = "ai";
 pub const KIND_HINT: &str = "hint";
 
 /// Built-in Keyriven Monitor launcher command catalog id. On an empty query
@@ -13,12 +14,14 @@ pub const MONITOR_COMMAND_ID: &str = "io.github.prakhar-1005.keyriven.monitor-co
 
 pub const ACTION_LAUNCH_APP: &str = "launch_app";
 pub const ACTION_OPEN_FILE: &str = "open_file";
+pub const ACTION_ASK_AI: &str = "ask_ai";
 pub const ACTION_COPY: &str = "copy";
 pub const ACTION_NONE: &str = "none";
 
 pub const MODE_LAUNCHER: &str = "launcher";
 pub const MODE_CALCULATOR: &str = "calculator";
 pub const MODE_FILE_ONLY: &str = "file_only";
+pub const MODE_AI: &str = "ai";
 pub const MODE_HINT: &str = "hint";
 pub const MODE_ERROR: &str = "error";
 
