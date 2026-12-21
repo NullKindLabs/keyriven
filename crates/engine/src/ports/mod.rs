@@ -4,6 +4,7 @@
 //! Query routing, calculator, fuzzy ranking, frecency storage and result shaping
 //! live here so the Swift and C# clients never duplicate search logic.
 
+pub mod ai;
 pub mod ffi;
 pub mod model;
 pub mod session;

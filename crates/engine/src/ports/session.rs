@@ -291,15 +291,36 @@ impl LauncherSession {
             );
         }
         if query.starts_with('?') {
-            return hint_response(
-                MODE_HINT,
-                query,
-                hint(
-                    "ai-unwired",
-                    "AI is not available yet",
-                    "Nothing was sent. AI will live in the Rust core.",
-                ),
-            );
+            let Some(question) = crate::ports::ai::extract_question(query) else {
+                return hint_response(
+                    MODE_HINT,
+                    query,
+                    hint(
+                        "ai-question",
+                        "Type a question after '?'",
+                        "Press Enter to ask your configured provider. Nothing is sent while typing.",
+                    ),
+                );
+            };
+            return SearchResponse {
+                mode: MODE_AI.to_string(),
+                query: query.to_string(),
+                results: vec![LaunchResult {
+                    id: "ai:submit".to_string(),
+                    kind: KIND_AI.to_string(),
+                    title: "Ask AI".to_string(),
+                    subtitle: "Sent only when you press Enter, to your configured provider"
+                        .to_string(),
+                    action: ACTION_ASK_AI.to_string(),
+                    value: question.to_string(),
+                    icon_ref: "symbol:questionmark".to_string(),
+                    score: 0,
+                    actionable: true,
+                }],
+                file_query: None,
+                files_ready: true,
+                error: None,
+            };
         }
 
         if let Some(rest) = query.strip_prefix('/') {
@@ -628,7 +649,7 @@ mod tests {
     #[test]
     fn unsupported_prefixes_render_hints_and_never_route_files() {
         let session = session_with_apps();
-        for query in ["> rm -rf /", "@tool {}", "? what is this"] {
+        for query in ["> rm -rf /", "@tool {}"] {
             let response = session.search(request(query, vec![], true));
             assert_eq!(response.mode, MODE_HINT, "{query}");
             assert!(response.file_query.is_none(), "{query}");
@@ -638,6 +659,30 @@ mod tests {
             assert_eq!(result.action, ACTION_NONE);
             assert!(!result.actionable);
             assert!(result.value.is_empty());
+        }
+    }
+
+    #[test]
+    fn ai_queries_expose_explicit_submit_row_and_bare_marker_is_a_hint() {
+        let session = session_with_apps();
+        let submit = session.search(request("? what is 2+2", vec![], true));
+        assert_eq!(submit.mode, MODE_AI);
+        assert!(submit.file_query.is_none());
+        let result = &submit.results[0];
+        assert_eq!(result.id, "ai:submit");
+        assert_eq!(result.kind, KIND_AI);
+        assert_eq!(result.title, "Ask AI");
+        assert_eq!(result.action, ACTION_ASK_AI);
+        assert_eq!(result.value, "what is 2+2");
+        assert!(result.actionable);
+
+        for query in ["?", "?   "] {
+            let hint = session.search(request(query, vec![], true));
+            assert_eq!(hint.mode, MODE_HINT, "{query}");
+            assert!(hint.file_query.is_none(), "{query}");
+            assert_eq!(hint.results.len(), 1);
+            assert_eq!(hint.results[0].kind, KIND_HINT);
+            assert!(!hint.results[0].actionable);
         }
     }
 

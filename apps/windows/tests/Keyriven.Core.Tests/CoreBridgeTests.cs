@@ -100,13 +100,41 @@ public sealed class CoreBridgeTests : IDisposable
         Assert.False(hint.Actionable);
         Assert.Equal(string.Empty, hint.Value);
 
-        foreach (var query in new[] { "@tool {}", "? what is this" })
+        foreach (var query in new[] { "@tool {}" })
         {
             var blocked = core.Search(query, now: 1_760_000_000);
             Assert.Equal("hint", blocked.Mode);
             Assert.Null(blocked.FileQuery);
             Assert.All(blocked.Results, row => Assert.False(row.Actionable));
         }
+
+        var ai = core.Search("? what is 2+2", now: 1_760_000_000);
+        Assert.Equal("ai", ai.Mode);
+        Assert.Null(ai.FileQuery);
+        var aiRow = Assert.Single(ai.Results);
+        Assert.Equal("ai", aiRow.Kind);
+        Assert.Equal("ask_ai", aiRow.Action);
+        Assert.True(aiRow.Actionable);
+        Assert.Equal("what is 2+2", aiRow.Value);
+
+        var bare = core.Search("?", now: 1_760_000_000);
+        Assert.Equal("hint", bare.Mode);
+        Assert.False(Assert.Single(bare.Results).Actionable);
+
+        var defaults = KeyrivenAi.Defaults();
+        Assert.False(string.IsNullOrWhiteSpace(defaults.BaseUrl));
+        Assert.Equal("gpt-4o-mini", defaults.Model);
+        var prepared = KeyrivenAi.Prepare("? what is 2+2?", "https://api.example.test/v1/", "mock-model");
+        Assert.Equal("what is 2+2?", prepared.Question);
+        Assert.Equal("https://api.example.test/v1/chat/completions", prepared.Endpoint);
+        Assert.Contains("mock-model", prepared.BodyJson, StringComparison.Ordinal);
+        Assert.Contains("what is 2+2?", prepared.BodyJson, StringComparison.Ordinal);
+        var answer = KeyrivenAi.ParseResponse(
+            "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"  Mock answer: 4  \"}}]}");
+        Assert.Equal("Mock answer: 4", answer);
+        var failure = Assert.Throws<AiException>(() => KeyrivenAi.ParseResponse("not json secret-question"));
+        Assert.DoesNotContain("secret-question", failure.Message, StringComparison.Ordinal);
+        Assert.Throws<AiException>(() => KeyrivenAi.Prepare("?", "", ""));
     }
 
     [Fact]

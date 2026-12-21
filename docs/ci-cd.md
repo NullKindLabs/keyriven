@@ -6,7 +6,9 @@ or `docs/`. It checks both standalone Rust packages:
 
 - `cargo fmt --check` and strict `cargo clippy --all-targets --locked -- -D warnings`
 - locked dependency fetch, then `cargo build`/`cargo test` with
-  `CARGO_NET_OFFLINE=true` (mock engine and mock AI fixtures included)
+  `CARGO_NET_OFFLINE=true` (mock engine and mock AI fixtures included; shared
+  Rust `ports::ai` shaping/parsing tests also run in `ports.yml` core,
+  `ports.yml` macOS/Windows native builds and `dotnet test` for Windows)
 - a real desktop `EngineClient` to real `keyriven-engine` smoke test
 - build-only package validation (`scripts/package.sh`) that builds both
   release binaries with `--locked`, creates the `.deb` and AppImage, verifies
@@ -28,8 +30,10 @@ requests (except docs-only changes) and manual dispatch with read-only
   `KeyrivenAppTests` exercising the real AppKit palette/field editor, Monitor
   activation/empty-launcher pinning, hotkey occupancy/conflict preservation,
   Settings recorder/persistence/display refresh, async search cancellation and
-  `NSMetadataQuery` lifecycle) and builds the
-  universal arm64 + x86_64 `Keyriven.app` with `scripts/macos-build.sh`,
+  `NSMetadataQuery` lifecycle, plus mocked AI settings/keychain-seam,
+  URLProtocol request/cancellation/stale-result tests with no live keys) and
+  builds the universal arm64 + x86_64 `Keyriven.app` with
+  `scripts/macos-build.sh`,
   producing both the unsigned zip and a read-only drag-install DMG
   (`Keyriven-<version>-macos-universal-unsigned.dmg` with `Keyriven.app` plus
   `Applications -> /Applications`) via `hdiutil`.
@@ -40,8 +44,9 @@ requests (except docs-only changes) and manual dispatch with read-only
   byte-identical app versus the verified zip, and packaged `--smoke` checks
   from the mounted bundle. Both artifacts and `.sha256` sidecars are uploaded
   as `keyriven-macos-unsigned`.
-- `windows` (`windows-2022`): builds, smoke tests and uploads the unsigned
-  Windows zip as `keyriven-windows-unsigned`.
+- `windows` (`windows-2022`): builds, runs Rust core + `.NET` mocked AI/bridge
+  tests (no live keys/network), smoke tests and uploads the unsigned Windows
+  zip as `keyriven-windows-unsigned`.
 
 `.github/workflows/macos-dmg-repackage.yml` is a manual, read-only
 `workflow_dispatch` workflow that repackages an already released public macOS

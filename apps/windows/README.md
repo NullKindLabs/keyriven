@@ -30,13 +30,37 @@ limitations.
 
 ## Projects
 
-- `src/Keyriven.Core` (`net8.0`) — P/Invoke resolver + `KeyrivenCoreBridge`
-  and JSON DTOs.
+- `src/Keyriven.Core` (`net8.0`) — P/Invoke resolver,
+  `KeyrivenCoreBridge`/JSON DTOs, portable AI FFI wrapper, async `AiClient`
+  (no redirects, bounded, cancellable), non-secret `AiSettingsStore`,
+  `AiCredentialStore` (Windows Credential Manager), config resolver
+  (environment/secure-store precedence) and stale-result tracker.
 - `src/Keyriven.App` (`net8.0-windows`, WPF + WinForms tray) — palette,
-  discovery, icons, file index, hotkey, tray, `--smoke`.
+  discovery, icons, file index, hotkey, tray, accessible AI settings window
+  (tray → Settings… or Ctrl+,), explicit `?` BYOK AI submission/pending/
+  answer/error rows, `--smoke`.
 - `tests/Keyriven.Core.Tests` — xUnit integration tests against the real
-  shared core library (`KEYRIVEN_CORE_LIBRARY` or beside test binaries).
+  shared core library (`KEYRIVEN_CORE_LIBRARY` or beside test binaries),
+  including mocked HTTP AI transport, cancellation/timeout/redirect/bounds,
+  config env precedence, fake secure store and stale-result tests (no live
+  keys or network).
 
 `Keyriven.exe --smoke --smoke-report <path>` runs headless packaged checks
-(core FFI, calculator/hints/ranking/file routing, real Start Menu discovery,
-cache round-trips) without opening a window and exits 0 only when all pass.
+(core FFI, calculator/hints/ranking/file routing, AI `?` routing and
+prepare/parse shaping, real Start Menu discovery, cache round-trips) without
+opening a window and exits 0 only when all pass.
+
+## BYOK AI and privacy
+
+`? question` shows an "Ask AI" row while typing; nothing is sent until you
+press Enter or click it. Configure an OpenAI-compatible endpoint/model and key
+in Settings (tray menu → Settings… or Ctrl+, while open) — the key is stored
+in Windows Credential Manager (`Keyriven.AI.ApiKey`) and never displayed
+again, endpoint/model in `%LOCALAPPDATA%\Keyriven\settings.json` — or use
+`KEYRIVEN_AI_API_KEY`/`OPENAI_API_KEY` and optional
+`KEYRIVEN_AI_BASE_URL`/`KEYRIVEN_AI_MODEL` environment overrides. Requests are
+async, cancellable, bounded (30 s / 256 KiB), refuse redirects so the Bearer
+key is only sent to the configured endpoint, and late results/errors are
+dropped after query changes or hiding. Keyriven keeps no query/answer history
+and never logs secrets, question text or provider bodies; local search stays
+offline.

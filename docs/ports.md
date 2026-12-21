@@ -22,10 +22,10 @@ workflows are intentionally untouched by this work.
                              ▼
           ┌──────────────────────────────────────────┐
           │ Shared Rust core: crates/engine          │
-          │ new module `ports` + existing `fuzzy`,   │
-          │ `calculator`, `protocol`, `history`      │
-          │ routing, calculator, ranking, frecency,  │
-          │ hints, privacy-preserving usage storage  │
+          │ `ports` + existing `fuzzy`, `calculator`,│
+          │ `protocol`, `history`; routing, ranking, │
+          │ frecency, hints, BYOK AI request shaping,│
+          │ response parsing, privacy-safe storage   │
           └──────────────────────────────────────────┘
 ```
 
@@ -35,11 +35,16 @@ One shared Rust core provides **all** common logic from the first version:
 - calculator evaluation (reuses `calculator::evaluate`);
 - deterministic fuzzy app/file ranking (reuses `fuzzy::score_terms`);
 - frecency scoring and privacy-preserving persistence (hashed keys only);
+- BYOK AI `?` routing, endpoint validation, request body construction,
+  response parsing and readable error shaping (the shared core stays offline
+  and never receives the API key);
 - result shaping and envelope JSON returned to the native clients.
 
-Swift and C# contain **no calculator, fuzzy matcher, ranker or frecency
-implementation**. They discover apps/files, render rows, extract real icons,
-register OS hotkeys, manage windows/focus and perform native open/copy actions.
+Swift and C# contain **no calculator, fuzzy matcher, ranker, frecency or AI
+request/response shaping implementation**. They discover apps/files, render
+rows, extract real icons, register OS hotkeys, manage windows/focus, perform
+native open/copy actions, run the async HTTP request through the platform
+networking stack and keep the API key in the OS secure store or environment.
 
 The core lives inside the existing `crates/engine` package as library
 `keyriven_core` with crate types `rlib`, `staticlib` and `cdylib`:
@@ -60,18 +65,19 @@ The core lives inside the existing `crates/engine` package as library
   `crates/engine/src/protocol.rs` and covered by the existing protocol/feature
   tests. `keyriven_core_version()` reports `keyriven-core 0.1.0
   (jsonl-protocol-1)`, and native smoke/bridge tests assert that marker.
-- The ports do not yet connect a line-oriented engine process. Features that
-  belong to the shared engine in the future (AI, MCP tools, workflows, shell)
-  are deliberately absent or rendered as non-actionable hints. No arbitrary
-  shell execution exists in either native port; `>` always shows a disabled
-  hint.
+- The ports do not yet connect a line-oriented engine process. MCP tools,
+  workflows and shell execution remain absent or non-actionable hints. No
+  arbitrary shell execution exists in either native port; `>` always shows a
+  disabled hint. Optional BYOK AI is now wired natively (see below) while the
+  shared Rust core remains local/offline for routing and shaping.
 - C ABI: [`crates/engine/include/keyriven_core.h`](../crates/engine/include/keyriven_core.h)
   (mirrored byte-for-byte at
   `apps/macos/Sources/CKeyrivenCore/include/keyriven_core.h`; CI and build
   scripts run `cmp`). Entry points: `keyriven_core_new`, `_free`,
   `_version`, `_set_catalog`, `_set_files`, `_search`, `_record_use`,
-  `_string_free`. Every entry point catches panics; returned strings must be
-  freed with `_string_free`.
+  `_ai_defaults`, `_ai_prepare`, `_ai_parse_response`, `_string_free`.
+  Every entry point catches panics; returned strings must be freed with
+  `_string_free`.
 
 ### JSON sent across the C ABI
 
@@ -218,7 +224,8 @@ Single-character file queries are intentionally skipped (native returns
 | plain text | Rust core ranks apps immediately; native file candidates are merged when ready. Empty query lists frecent apps, then alphabetical apps. |
 | `= expression` | Shared `calculator::evaluate`. Valid result is a copy row (Enter copies and hides); incomplete/invalid shows a quiet hint. |
 | `/ name` | Files only. On macOS uses Spotlight; on Windows uses the cached local index. `filesReady=false` shows “Searching files…”. |
-| `>`, `@`, `?` | Non-actionable hint rows; nothing is executed or sent. Shell is disabled by policy; MCP/AI are reserved for future shared-core integration. |
+| `>`, `@` | Non-actionable hint rows; nothing is executed or sent. Shell execution is disabled by policy; MCP tool calls are not wired in the native ports. |
+| `? question` | Optional BYOK AI. Typing shows only an **Ask AI** submit row; **only pressing Enter** (or clicking the row) sends the request to the configured OpenAI-compatible provider, never to the engine or local file search. Bare `?` shows a hint. |
 
 On an empty launcher (open or after clearing), the built-in **Keyriven
 Monitor** command appears exactly once as the second actionable row. If the
@@ -228,6 +235,59 @@ first row is a meaningful fallback **Applications** folder command targeting
 apps while Monitor stays second. Typing uses normal Rust ranking with no
 pinning, and Enter or clicking the Monitor row opens the built-in dashboard
 without attempting a filesystem launch.
+
+### BYOK AI (`?` queries, macOS and Windows)
+
+Optional "bring your own key" AI matches the Linux UX and requires no Keyriven
+account or subscription:
+
+- **Explicit submission only**: a `?` query shows an "Ask AI" row while typing
+  (a hint for bare `?`). Nothing is sent while typing; pressing Enter on the
+  Ask AI row (or clicking it) sends exactly one request. `?` queries never go
+  to the engine or local file search, and the shared Rust core performs no
+  network I/O.
+- **OpenAI-compatible provider**: `POST {base}/chat/completions` with the same
+  concise-assistant system prompt as Linux. Base URL/model default to
+  `https://api.openai.com/v1` and `gpt-4o-mini`; any compatible HTTPS endpoint
+  (or local HTTP server) can be configured. No account is mandatory; BYOK is
+  entirely optional and local search/calculator/files continue offline.
+- **Key configuration**: API key comes from `KEYRIVEN_AI_API_KEY`, falling back
+  to `OPENAI_API_KEY`, then the OS secure store. `KEYRIVEN_AI_BASE_URL` and
+  `KEYRIVEN_AI_MODEL` override settings. Keys are never written to settings,
+  caches, usage files, command lines, logs or error messages. At startup the
+  app captures environment config into memory and removes the secret variables
+  (`KEYRIVEN_AI_API_KEY`, `OPENAI_API_KEY`) from its process environment so
+  child processes (Monitor SSH on macOS, shell-opened files/apps on Windows)
+  never inherit them; Monitor SSH also sanitizes its child environment again.
+  - **macOS**: Settings (`⌘,`, app menu, or status menu) has an accessible AI
+    Provider section (Base URL, Model, secure API key field, Save AI Settings,
+    Remove Stored Key, status). Non-secret endpoint/model are persisted in
+    `UserDefaults` (`KeyrivenAiBaseURL`, `KeyrivenAiModel`); the key is stored
+    as a generic password in the user's Keychain (`KeychainAiSecretStore`,
+    service `io.github.prakhar-1005.keyriven.ai`). Stored keys are never
+    displayed back; the field is only for replacing one.
+  - **Windows**: accessible WPF Settings window (tray menu → Settings… or
+    Ctrl+, while the palette is open) has Base URL, Model, password-box API
+    key, Save AI Settings, Remove Stored Key and live status with
+    automation names. Non-secret endpoint/model are persisted in
+    `%LOCALAPPDATA%\Keyriven\settings.json`; the key is stored in Windows
+    Credential Manager (`Keyriven.AI.ApiKey` generic credential) or supplied
+    via environment variables.
+- **Async, cancellable, stale-safe**: native URLSession (macOS) and HttpClient
+  (Windows) run the request off the UI thread with a 30 s timeout, 256 KiB
+  response bound, no cookies/cache and redirects refused so the Authorization
+  header can never be forwarded to an unrelated endpoint. Editing the query or
+  hiding the palette invalidates the request generation and cancels the
+  in-flight task; late answers/errors are dropped and cannot replace a newer
+  query or clear a newer pending request. While pending, the palette shows
+  "Asking AI provider…".
+- **Answers and failures**: a successful answer becomes an actionable
+  `AI answer` row (copy action: Enter copies the full answer and hides;
+  accessible label includes the snippet). Failures become readable
+  non-actionable rows (missing key, invalid URL/question, HTTP status, timeout,
+  unreachable provider, malformed/oversized response) that never contain the
+  key, the question text or the provider body. Missing key/invalid config fail
+  before any network request.
 
 ### Frecency and privacy
 
@@ -241,6 +301,12 @@ as `app:<launch target>` (built-in commands without a launch target use their
 catalog id). Usage is recorded only after a native open succeeds
 (file/app/Monitor dashboard); queries are never stored. App/file caches contain
 only names/paths needed to render and index; nothing is uploaded.
+
+BYOK AI keeps **no query/answer history** on either platform. Secrets live only
+in the environment or the OS secure store (Keychain / Windows Credential
+Manager); settings files contain only endpoint/model. Nothing is sent to any
+AI endpoint until Enter is pressed on an explicit `?` submission, and only to
+the configured endpoint.
 
 ## UI specification
 
@@ -327,8 +393,9 @@ core (including the app-prefixed Monitor result/usage identity) plus
 Monitor pinning, keyboard/mouse Monitor activation callback, ordinary app
 launch preservation, async file-search cancellation, real `NSMetadataQuery`
 lifecycle, hotkey planning/conflict preservation, Settings recorder,
-persistence/reset/display refresh, key-repeat gating, and single-instance
-locking) — builds a universal
+persistence/reset/display refresh, AI settings/keychain-mock/mocked
+URLSession request/cancellation/stale-result tests, key-repeat gating, and
+single-instance locking) — builds a universal
 `Keyriven.app` via SwiftPM, ad-hoc signs it, and writes both the existing zip
 and a read-only drag-install DMG:
 
@@ -367,7 +434,8 @@ architecture, `/usr/bin/codesign --verify --deep --strict`, static linking of
 the Rust core (`otool -L` must not mention `keyriven_core`), then runs
 `Keyriven.app/Contents/MacOS/Keyriven --smoke --smoke-report ...` and reads
 the JSON with `plutil`. `--smoke` verifies the bundle identifier, core version
-marker, calculator, blocked shell hint, ranking, pending file routing, indexed
+marker, calculator, blocked shell hint, AI `?` routing and portable
+prepare/parse shaping (offline), ranking, pending file routing, indexed
 file ranking, real installed app discovery, real-app ranking/frecency
 round-trip, app cache round-trip, Monitor command result/empty-query second
 row, Control+Space default with Option+Space fallback/no-Cmd+Space automatic
@@ -375,8 +443,11 @@ candidate, Spotlight candidate filtering, and single-instance lock/ready
 handshake.
 
 Data written by the app: `~/Library/Application Support/Keyriven/usage.json`,
-`apps-cache.json`, `instance.lock`, and the chosen global shortcut token in
-`UserDefaults` (`KeyrivenHotkey` in the app bundle preference domain).
+`apps-cache.json`, `instance.lock`; non-secret AI endpoint/model in
+`UserDefaults` (`KeyrivenAiBaseURL`, `KeyrivenAiModel`); the chosen global
+shortcut token in `UserDefaults` (`KeyrivenHotkey` in the app bundle preference
+domain). The API key is stored only in Keychain (or environment), never in
+files/preferences.
 
 ### Windows (native Windows x64 + Rust + .NET SDK 8.0.428)
 
@@ -387,9 +458,9 @@ Data written by the app: `~/Library/Application Support/Keyriven/usage.json`,
 
 `windows-build.ps1` builds `keyriven_core.dll` for `x86_64-pc-windows-msvc`,
 runs `cargo test --lib ports` (the Unix-only shell/MCP fixtures are not run on
-Windows), runs `dotnet test` for `Keyriven.Core.Tests` against the real DLL,
-publishes a self-contained single-file WPF `Keyriven.exe` for `win-x64`, and
-creates:
+Windows), runs `dotnet test` for `Keyriven.Core.Tests` against the real DLL
+(including mocked HTTP/secure-store/env AI tests), publishes a self-contained
+single-file WPF `Keyriven.exe` for `win-x64`, and creates:
 
 - `dist/ports/windows/Keyriven-0.1.0-windows-x64-unsigned.zip` containing
   `Keyriven.exe`, `keyriven_core.dll` and `README.txt`
@@ -397,11 +468,14 @@ creates:
 
 `windows-smoke.ps1` checks SHA256, extracts the zip to a temporary folder,
 runs `Keyriven.exe --smoke --smoke-report ...` with `Start-Process -Wait`,
-verifies every check and `appCount > 0`, and prints Authenticode status
+verifies every check (including AI `?` routing and portable prepare/parse,
+offline) and `appCount > 0`, and prints Authenticode status
 (expected `NotSigned` for the unsigned artifact).
 
 Data written by the app: `%LOCALAPPDATA%\Keyriven\usage.json`,
-`apps-cache.json`, `files-cache.json`.
+`apps-cache.json`, `files-cache.json`; non-secret AI endpoint/model in
+`%LOCALAPPDATA%\Keyriven\settings.json`. The API key is stored only in Windows
+Credential Manager (or environment), never in files/settings/caches.
 
 ### Shared core on Linux (also CI `core` job)
 
@@ -435,19 +509,23 @@ job, concurrency cancellation and per-job timeouts.
 - `core` (`ubuntu-latest`): runs `scripts/ports-core-check.sh` (shared core +
   Linux base engine regression).
 - `macos` (`macos-15`): installs both Apple Rust targets, logs the runner
-  architecture plus Xcode/Swift versions, runs `scripts/macos-build.sh`,
+  architecture plus Xcode/Swift versions, runs `scripts/macos-build.sh` (which
+  runs all SwiftPM tests including mocked AI network/keychain-settings tests),
   `scripts/macos-smoke.sh` and `scripts/macos-dmg-smoke.sh`, and uploads the
   unsigned zip + read-only DMG with their `.sha256` sidecars as
   `keyriven-macos-unsigned`. `macos-14` was retired by GitHub on
   2026-11-02, so the job targets `macos-15` instead.
 - `windows` (`windows-2022`): installs Rust and .NET 8.0.428 from
-  `apps/windows/global.json`, runs `scripts/windows-build.ps1` and
+  `apps/windows/global.json`, runs `scripts/windows-build.ps1` (including
+  Rust core FFI and `.NET` mocked AI/bridge tests) and
   `scripts/windows-smoke.ps1`, uploads `keyriven-windows-unsigned`.
 
 Both artifacts are unsigned local builds (see limitations). CI runs the native
 builds, packaged smoke checks, and hosted macOS AppKit/SwiftPM regression tests
-that exercise the real palette window/field editor, async search cancellation,
-`NSMetadataQuery` lifecycle, hotkey planning and single-instance locking.
+that exercise the real palette window/field editor, async search/AI
+cancellation and stale-result protection, mocked OpenAI-compatible HTTP
+requests (no live keys/network), `NSMetadataQuery` lifecycle, hotkey planning
+and single-instance locking.
 Hosted runners still cannot validate the user's live Spotlight index/TCC
 prompts, physical global-hotkey delivery, real app launch/clipboard, multi-
 display or VoiceOver behaviour; those remain hardware runbook checks.
@@ -538,14 +616,26 @@ These steps must be performed on real Mac and Windows hardware. They have
    that `/` restricts to files only.
 7. Calculator: `= 2+2`, `= sqrt(16)`, `= 2^10`, `= 0.1+0.2`, invalid `= 2+`;
    Enter copies the value and hides. Clipboard content should match exactly.
-8. Hints: `> echo hi`, `@tool {}`, `? question` show non-actionable hints and
-   never launch anything, open a shell, or touch the network.
-9. Accessibility: VoiceOver (macOS) / Narrator (Windows) reads search field,
-   result labels and arrow-selection announcements; keyboard-only operation
-   works; verify light, dark, high-contrast/increase-contrast, 100–200% display
-   scaling and a secondary display. macOS: enable “Show scroll bars”/larger
-   accessibility display text if available and check clipping; report issues.
-10. Clean exit: macOS Quit from menu bar item and `⌘Q` while open; Windows tray
+8. Hints: `> echo hi`, `@tool {}` show non-actionable hints and never launch
+   anything or open a shell. Bare `?` shows a hint; `? question` shows the
+   Ask AI row without any network activity while typing.
+9. BYOK AI (optional, BYOK): open Settings (macOS `⌘,`/menu/status menu;
+   Windows tray → Settings… or Ctrl+,) and verify accessible fields, Save
+   Settings validation, key entry via secure field/password box, stored-key
+   status without revealing the key, Remove Stored Key, and environment
+   override status. On Enter over `? question`, verify the pending row, async
+   answer row (Enter copies the full answer), readable error for a wrong key or
+   unreachable provider (no key/question leakage), cancellation/stale-result
+   behavior when editing the query or hiding, and that missing key fails
+   offline before any network request. A reachable provider/key is optional for
+   this check (do not use shared/live keys on shared machines).
+10. Accessibility: VoiceOver (macOS) / Narrator (Windows) reads search field,
+    result labels, AI status announcements and arrow-selection announcements;
+    keyboard-only operation works; verify light, dark, high-contrast/
+    increase-contrast, 100–200% display scaling and a secondary display. macOS:
+    enable “Show scroll bars”/larger accessibility display text if available
+    and check clipping; report issues.
+11. Clean exit: macOS Quit from menu bar item and `⌘Q` while open; Windows tray
     right-click → Exit and `Ctrl+Q`. Confirm process disappears, hotkey is
     released (other apps can register it), and relaunch works.
 
@@ -585,26 +675,30 @@ locally with isolated tooling outside the repository (no sudo, no global
 installs, `CARGO_BUILD_JOBS=1`):
 
 - `cargo fmt --check`, strict Clippy (`--all-targets --locked -- -D warnings`)
-  and `cargo test --locked` passed: 67 library unit tests (including the new
-  Monitor command prefix/pin/usage regression), 6 feature integration tests,
-  4 MCP fixture tests, 19 monitor tests and 6 protocol tests (102 total). The
-  shared core release library also builds in `rlib` + `staticlib` + `cdylib`
-  forms.
+  and `cargo test --locked` passed: 74 library unit tests (including the new
+  portable AI routing/prepare/parse/shape tests and Monitor command
+  prefix/pin/usage regression), 6 feature integration tests, 4 MCP fixture
+  tests, 19 monitor tests and 6 protocol tests (109 total). The shared core
+  release library also builds in `rlib` + `staticlib` + `cdylib` forms.
 - `swift test` on Linux with Swift 6.0.3 linked the locally built
-  `libkeyriven_core.so`: 32 tests passed — 5 `KeyrivenBridgeTests` (including
-  real C ABI Monitor command result ID/value and usage identity) and 27
-  `KeyrivenMonitorKitTests`. `swiftc -parse` passed for all macOS Swift
-  sources, including the new Settings/AppKit tests; hosted `macos-15` CI runs
-  the AppKit tests against the real Rust static library.
+  `libkeyriven_core.so`: 34 tests passed — 6 `KeyrivenBridgeTests` (including
+  real C ABI Monitor command result ID/value and usage identity plus offline
+  AI `?` routing/prepare/parse shaping) and 28 `KeyrivenMonitorKitTests`
+  (including SSH child-environment secret scrubbing).
+  `swiftc -parse` passed for all macOS Swift sources, including the new
+  AI/Settings/AppKit tests; hosted `macos-15` CI runs the AppKit/URLProtocol
+  tests against the real Rust static library.
 - All workflow YAML files parse locally, including the updated three-platform
   release pipeline (`meta` → Linux packages + macOS + Windows → tag-only
   publish).
 - `Keyriven.Core.Tests` (xUnit, SDK 8.0.428) on Linux with
-  `KEYRIVEN_CORE_LIBRARY` pointing at the locally built shared library: 5
-  tests passed, exercising real P/Invoke for the same core paths plus disposed
-  handle handling.
+  `KEYRIVEN_CORE_LIBRARY` pointing at the locally built shared library: 14
+  tests passed, exercising real P/Invoke for core paths, disposed handles and
+  mocked HTTP AI transport/cancellation/timeout/redirect/bounds, config
+  precedence and stale-result protection (no live keys or network).
 - `dotnet build src/Keyriven.App` on Linux with `EnableWindowsTargeting=true`:
-  WPF XAML/C# compilation succeeded with 0 warnings and 0 errors. `dotnet
+  WPF XAML/C# compilation (including the accessible AI settings window and
+  palette AI integration) succeeded with 0 warnings and 0 errors. `dotnet
   publish -r win-x64 --self-contained -p:PublishSingleFile=true` also
   completed and produced `Keyriven.exe`; neither was executed locally (no
   Windows runtime here).
@@ -621,9 +715,13 @@ installs, `CARGO_BUILD_JOBS=1`):
   not notarized); Windows zips are not Authenticode signed. SmartScreen and
   Gatekeeper warnings are expected. No installer, auto-update, or
   notarized/Developer ID macOS signing.
-- **Shell/MCP/AI not wired**: `>`, `@`, `?` are hints. Shell execution is
-  intentionally unavailable. Future AI/MCP/workflows belong in the shared Rust
-  core, not native clients.
+- **Shell/MCP not wired**: `>` and `@` remain hints; shell execution and MCP
+  tools are intentionally unavailable in the native ports. Optional BYOK AI is
+  wired via the shared Rust shaping helpers + native async HTTP; provider
+  reachability, key validity, endpoint compatibility, streaming and full
+  multi-line answer display are not included (answers show a snippet and copy
+  the full bounded text). Error messages are deliberately generic so they
+  never echo secrets or question text.
 - **macOS file search** depends on Spotlight being enabled for the home scope;
   it searches filenames only, excludes hidden/Library/node_modules/Caches/`.app`
   paths, skips one-character queries, caps candidates at 200 and waits at most
@@ -645,10 +743,12 @@ installs, `CARGO_BUILD_JOBS=1`):
   greater than 4; apps without readable `Info.plist` names are skipped.
   Localized `InfoPlist.strings` names are not resolved.
 - **Preferences**: macOS Settings supports global-shortcut recording, reset,
-  persistence and conflict handling; Windows has no settings UI. Appearance
-  follows OS light/dark (macOS effective appearance, Windows registry theme
-  read on show/system change). Environment override remains available on both
-  platforms.
+  persistence and conflict handling plus BYOK AI endpoint/model/secure-key
+  settings; Windows has an accessible AI settings window (tray menu / Ctrl+,)
+  while global shortcut remains env-overridable only. Appearance follows OS
+  light/dark (macOS effective appearance, Windows registry theme read on
+  show/system change). Environment overrides (`KEYRIVEN_HOTKEY`,
+  `KEYRIVEN_AI_*`, `OPENAI_API_KEY`) remain available on both platforms.
 - **Tooling**: Windows CI runs only `cargo test --lib ports`; the existing
   Unix-only engine tests remain in the Linux `core` job. The SwiftPM executable
   target exists only on macOS (Linux builds just the bridge + tests).

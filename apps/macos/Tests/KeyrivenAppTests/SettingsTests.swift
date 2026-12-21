@@ -144,6 +144,9 @@ final class SettingsTests: XCTestCase {
         let controller = SettingsWindowController(
             manager: manager,
             store: store,
+            aiSettingsStore: AiSettingsStore(defaults: defaults),
+            aiSecretStore: FakeAiSecretStore(),
+            aiEnvironment: [:],
             onBindingChanged: { displayUpdates.append($0) }
         )
         controller.present()
@@ -178,6 +181,9 @@ final class SettingsTests: XCTestCase {
         let controller = SettingsWindowController(
             manager: manager,
             store: store,
+            aiSettingsStore: AiSettingsStore(defaults: defaults),
+            aiSecretStore: FakeAiSecretStore(),
+            aiEnvironment: [:],
             onBindingChanged: { displayUpdates.append($0) }
         )
         controller.present()
@@ -209,6 +215,9 @@ final class SettingsTests: XCTestCase {
         let controller = SettingsWindowController(
             manager: manager,
             store: store,
+            aiSettingsStore: AiSettingsStore(defaults: defaults),
+            aiSecretStore: FakeAiSecretStore(),
+            aiEnvironment: [:],
             onBindingChanged: { displayUpdates.append($0) }
         )
         controller.present()
@@ -232,6 +241,78 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(displayUpdates.last, active)
         XCTAssertTrue(controller.statusLabel.stringValue.contains("already in use"))
         controller.close()
+    }
+
+    func testAiSettingsValidateSaveSecurelyMaskKeyAndRemove() throws {
+        XCTAssertTrue(Thread.isMainThread)
+        let (store, defaults, suite) = makeStore()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let active = try XCTUnwrap(HotkeyPlanner.parse("control+space"))
+        let manager = FakeHotkeyManager(activeBinding: active)
+        let secrets = FakeAiSecretStore()
+        let controller = SettingsWindowController(
+            manager: manager,
+            store: store,
+            aiSettingsStore: AiSettingsStore(defaults: defaults),
+            aiSecretStore: secrets,
+            aiEnvironment: [:]
+        )
+        controller.present()
+        controller.close()
+
+        XCTAssertEqual(controller.aiBaseURLField.accessibilityLabel(), "AI base URL")
+        XCTAssertEqual(controller.aiModelField.accessibilityLabel(), "AI model")
+        XCTAssertEqual(controller.aiKeyField.accessibilityLabel(), "AI API key")
+        XCTAssertEqual(controller.aiSaveButton.accessibilityLabel(), "Save AI settings")
+        XCTAssertEqual(controller.aiRemoveKeyButton.accessibilityLabel(), "Remove stored AI key")
+        XCTAssertTrue(controller.aiStatusLabel.stringValue.contains("not set"))
+
+        controller.aiBaseURLField.stringValue = "ftp://bad"
+        controller.aiModelField.stringValue = "model-x"
+        controller.aiKeyField.stringValue = "test-key-do-not-leak"
+        controller.saveAiSettings(nil)
+        XCTAssertNil(secrets.stored, "invalid settings must not store the key")
+        XCTAssertEqual(secrets.saveCount, 0)
+        XCTAssertTrue(controller.aiStatusLabel.stringValue.contains("http://"))
+        XCTAssertFalse(controller.aiStatusLabel.stringValue.contains("test-key-do-not-leak"))
+
+        controller.aiBaseURLField.stringValue = "https://example.test/v1"
+        controller.aiModelField.stringValue = "model-x"
+        controller.saveAiSettings(nil)
+        XCTAssertEqual(secrets.stored, "test-key-do-not-leak")
+        XCTAssertEqual(secrets.saveCount, 1)
+        XCTAssertEqual(controller.aiKeyField.stringValue, "", "key field is cleared after storing")
+        XCTAssertEqual(AiSettingsStore(defaults: defaults).load().baseURL, "https://example.test/v1")
+        XCTAssertEqual(AiSettingsStore(defaults: defaults).load().model, "model-x")
+        XCTAssertEqual(controller.aiStatusLabel.stringValue, "AI settings saved.")
+        XCTAssertFalse(controller.aiStatusLabel.stringValue.contains("test-key-do-not-leak"))
+        let rawDefaults = String(describing: defaults.dictionaryRepresentation())
+        XCTAssertFalse(rawDefaults.contains("test-key-do-not-leak"))
+
+        controller.removeAiKey(nil)
+        XCTAssertNil(secrets.stored)
+        XCTAssertEqual(secrets.deleteCount, 1)
+        XCTAssertEqual(controller.aiStatusLabel.stringValue, "Stored AI key removed.")
+    }
+
+    func testAiSettingsShowEnvironmentKeySourceWithoutRevealingValue() throws {
+        XCTAssertTrue(Thread.isMainThread)
+        let (store, defaults, suite) = makeStore()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let active = try XCTUnwrap(HotkeyPlanner.parse("control+space"))
+        let manager = FakeHotkeyManager(activeBinding: active)
+        let controller = SettingsWindowController(
+            manager: manager,
+            store: store,
+            aiSettingsStore: AiSettingsStore(defaults: defaults),
+            aiSecretStore: FakeAiSecretStore(),
+            aiEnvironment: ["KEYRIVEN_AI_API_KEY": "env-secret-do-not-reveal"]
+        )
+        controller.present()
+        controller.close()
+        XCTAssertTrue(controller.aiStatusLabel.stringValue.contains("KEYRIVEN_AI_API_KEY"))
+        XCTAssertFalse(controller.aiStatusLabel.stringValue.contains("env-secret-do-not-reveal"))
+        XCTAssertFalse(controller.aiKeyField.placeholderString?.contains("env-secret-do-not-reveal") ?? false)
     }
 
     func testSettingsMenuItemIsAccessibleAndUsesCommandComma() throws {

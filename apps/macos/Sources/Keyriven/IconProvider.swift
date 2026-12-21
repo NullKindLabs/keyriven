@@ -27,10 +27,18 @@ final class IconProvider {
             .withSymbolConfiguration(configuration)
     }()
 
+    private lazy var aiImage: NSImage? = {
+        let configuration = NSImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
+        return NSImage(systemSymbolName: "questionmark.circle", accessibilityDescription: "AI")?
+            .withSymbolConfiguration(configuration)
+    }()
+
     func icon(for result: CoreResult) -> NSImage? {
         switch result.resultKind {
         case .calculator:
             return calculatorImage
+        case .ai:
+            return aiImage
         case .hint:
             return hintImage
         case .app, .file:

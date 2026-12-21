@@ -108,6 +108,47 @@ public enum Smoke {
                 blocked.results.first?.title ?? "no result"
             )
 
+            let aiRouting = try core.search(
+                query: "? what is 2+2",
+                files: [],
+                filesReady: true,
+                now: 1_760_000_000
+            )
+            let aiRow = aiRouting.results.first
+            let aiBare = try core.search(
+                query: "?",
+                files: [],
+                filesReady: true,
+                now: 1_760_000_000
+            )
+            check(
+                "core_ai_routing",
+                aiRouting.mode == "ai" && aiRouting.fileQuery == nil
+                    && aiRow?.resultKind == .ai && aiRow?.resultAction == .askAi
+                    && aiRow?.actionable == true && aiRow?.value == "what is 2+2"
+                    && aiBare.mode == "hint"
+                    && aiBare.results.allSatisfy { !$0.actionable },
+                aiRow?.title ?? "no result"
+            )
+
+            let aiDefaults = try KeyrivenAi.defaults()
+            let aiPrepared = try KeyrivenAi.prepare(
+                query: "? what is 2+2?",
+                baseUrl: aiDefaults.baseUrl,
+                model: aiDefaults.model
+            )
+            let aiAnswer = try KeyrivenAi.parseResponse(
+                #"{"choices":[{"message":{"role":"assistant","content":"  Mock answer: 4  "}}]}"#
+            )
+            check(
+                "ai_prepare_parse_offline",
+                aiPrepared.endpoint == aiDefaults.baseUrl + "/chat/completions"
+                    && aiPrepared.bodyJson.contains(aiDefaults.model)
+                    && aiPrepared.bodyJson.contains("what is 2+2?")
+                    && aiAnswer == "Mock answer: 4",
+                aiPrepared.endpoint
+            )
+
             let ranked = try core.search(query: "calc", files: [], filesReady: true, now: 1_760_000_000)
             check(
                 "core_app_ranking",

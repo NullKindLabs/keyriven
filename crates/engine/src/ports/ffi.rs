@@ -200,6 +200,73 @@ pub unsafe extern "C" fn keyriven_core_record_use(
     outcome.unwrap_or(-1)
 }
 
+fn ai_result_c_string(outcome: Result<serde_json::Value, String>) -> *mut c_char {
+    let value = match outcome {
+        Ok(value) => value,
+        Err(error) => serde_json::json!({"ok": false, "error": error}),
+    };
+    to_owned_c_string(value.to_string())
+}
+
+/// Portable BYOK AI defaults JSON: `{"ok":true,"baseUrl":"...","model":"..."}`.
+/// Release with `keyriven_core_string_free`.
+#[no_mangle]
+pub extern "C" fn keyriven_core_ai_defaults() -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        Ok(serde_json::json!({
+            "ok": true,
+            "baseUrl": crate::ports::ai::DEFAULT_BASE_URL,
+            "model": crate::ports::ai::DEFAULT_MODEL,
+        }))
+    }));
+    ai_result_c_string(outcome.unwrap_or_else(|_| Err("AI defaults unavailable".to_owned())))
+}
+
+/// Prepare one explicit `?` AI query. Request JSON:
+/// `{"query":"? ...","baseUrl":"...","model":"..."}`. Returns
+/// `{"ok":true,"question":"...","endpoint":"...","bodyJson":"..."}` or
+/// `{"ok":false,"error":"..."}`. The API key is never passed to or returned
+/// from the shared core. Release with `keyriven_core_string_free`.
+///
+/// # Safety
+/// `request_json` must be NULL or a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn keyriven_core_ai_prepare(request_json: *const c_char) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<serde_json::Value, String> {
+        let json = monitor_string_arg(request_json, "request_json")?;
+        let request: crate::ports::ai::PrepareRequest =
+            serde_json::from_str(&json).map_err(|_| "Invalid AI request JSON".to_string())?;
+        let prepared = crate::ports::ai::prepare(&request.query, &request.base_url, &request.model)
+            .map_err(|error| error.to_string())?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "question": prepared.question,
+            "endpoint": prepared.endpoint,
+            "bodyJson": prepared.body_json,
+        }))
+    }));
+    ai_result_c_string(outcome.unwrap_or_else(|_| Err("AI request preparation failed".to_owned())))
+}
+
+/// Parse one OpenAI-compatible chat-completion response body. Returns
+/// `{"ok":true,"answer":"..."}` or `{"ok":false,"error":"..."}`. Errors never
+/// echo the response body or question. Release with `keyriven_core_string_free`.
+///
+/// # Safety
+/// `response_body` must be NULL or a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn keyriven_core_ai_parse_response(
+    response_body: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<serde_json::Value, String> {
+        let body = cstr_to_string(response_body)
+            .ok_or_else(|| "Invalid AI response string".to_string())?;
+        let answer = crate::ports::ai::parse_answer(&body).map_err(|error| error.to_string())?;
+        Ok(serde_json::json!({"ok": true, "answer": answer}))
+    }));
+    ai_result_c_string(outcome.unwrap_or_else(|_| Err("AI response parsing failed".to_owned())))
+}
+
 /// Release a string returned by the search entry point or NULL.
 ///
 /// # Safety
@@ -435,6 +502,70 @@ mod tests {
 
         unsafe { keyriven_core_free(core) };
         let _ = std::fs::remove_file(&usage);
+    }
+
+    fn owned_value(raw: *mut c_char) -> Value {
+        assert!(!raw.is_null());
+        // SAFETY: raw is a valid NUL-terminated string returned by the core.
+        let text = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_owned();
+        unsafe { keyriven_core_string_free(raw) };
+        serde_json::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn ai_ffi_prepares_parses_and_never_echoes_secrets() {
+        let defaults = owned_value(keyriven_core_ai_defaults());
+        assert_eq!(defaults["ok"], true);
+        assert_eq!(defaults["baseUrl"], crate::ports::ai::DEFAULT_BASE_URL);
+        assert_eq!(defaults["model"], crate::ports::ai::DEFAULT_MODEL);
+
+        let request = c(&json!({
+            "query": "? what is 2+2?",
+            "baseUrl": "https://api.example.com/v1/",
+            "model": "mock-model"
+        })
+        .to_string());
+        let prepared = owned_value(unsafe { keyriven_core_ai_prepare(request.as_ptr()) });
+        assert_eq!(prepared["ok"], true);
+        assert_eq!(prepared["question"], "what is 2+2?");
+        assert_eq!(
+            prepared["endpoint"],
+            "https://api.example.com/v1/chat/completions"
+        );
+        let body = prepared["bodyJson"].as_str().unwrap();
+        assert!(body.contains("mock-model"));
+        assert!(body.contains("what is 2+2?"));
+        assert!(!serde_json::to_string(&prepared)
+            .unwrap()
+            .contains("test-key"));
+
+        let bad_request =
+            c(&json!({"query": "? hi", "baseUrl": "ftp://x", "model": "m"}).to_string());
+        let failed = owned_value(unsafe { keyriven_core_ai_prepare(bad_request.as_ptr()) });
+        assert_eq!(failed["ok"], false);
+        assert!(failed["error"].as_str().unwrap().contains("http"));
+
+        let empty_question = c(&json!({"query": "?", "baseUrl": "", "model": ""}).to_string());
+        let empty = owned_value(unsafe { keyriven_core_ai_prepare(empty_question.as_ptr()) });
+        assert_eq!(empty["ok"], false);
+        assert!(empty["error"].as_str().unwrap().contains("after '?'"));
+
+        let response =
+            c(r#"{"choices":[{"message":{"role":"assistant","content":"  Mock answer: 4  "}}]}"#);
+        let parsed = owned_value(unsafe { keyriven_core_ai_parse_response(response.as_ptr()) });
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["answer"], "Mock answer: 4");
+
+        let secret_body = c("not json with secret-question");
+        let bad = owned_value(unsafe { keyriven_core_ai_parse_response(secret_body.as_ptr()) });
+        assert_eq!(bad["ok"], false);
+        assert!(!serde_json::to_string(&bad)
+            .unwrap()
+            .contains("secret-question"));
+
+        let malformed = c("{not json");
+        let malformed_ai = owned_value(unsafe { keyriven_core_ai_prepare(malformed.as_ptr()) });
+        assert_eq!(malformed_ai["ok"], false);
     }
 
     #[test]

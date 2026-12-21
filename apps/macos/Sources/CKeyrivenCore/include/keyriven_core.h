@@ -38,8 +38,35 @@ int32_t keyriven_core_record_use(
     const char *identifier,
     uint64_t now_epoch_secs);
 
-/* Release a string returned by keyriven_core_search or a monitor entry point.
- * NULL is a no-op. */
+/*
+ * BYOK AI (portable shaping only; the shared core never performs network I/O
+ * and never receives the API key).
+ *
+ * Defaults: returns an owned UTF-8 JSON object
+ * {"ok":true,"baseUrl":"...","model":"..."}. Release with
+ * keyriven_core_string_free.
+ */
+char *keyriven_core_ai_defaults(void);
+
+/*
+ * Prepare one explicit `?` query. Request JSON:
+ * {"query":"? ...","baseUrl":"...","model":"..."}
+ * Returns an owned UTF-8 JSON object
+ * {"ok":true,"question":"...","endpoint":"...","bodyJson":"..."} or
+ * {"ok":false,"error":"..."}. Release with keyriven_core_string_free.
+ */
+char *keyriven_core_ai_prepare(const char *request_json);
+
+/*
+ * Parse one OpenAI-compatible chat-completion response body. Returns an owned
+ * UTF-8 JSON object {"ok":true,"answer":"..."} or {"ok":false,"error":"..."}.
+ * Errors never echo the body, question or any secret. Release with
+ * keyriven_core_string_free.
+ */
+char *keyriven_core_ai_parse_response(const char *response_body);
+
+/* Release a string returned by keyriven_core_search, an AI entry point or a
+ * monitor entry point. NULL is a no-op. */
 void keyriven_core_string_free(char *ptr);
 
 /*

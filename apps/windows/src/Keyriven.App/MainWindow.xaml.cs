@@ -23,10 +23,18 @@ public partial class MainWindow : Window
     private readonly KeyrivenCoreBridge _core;
     private readonly LauncherViewModel _viewModel;
     private readonly GlobalHotkey _hotkey = new();
+    private readonly AiClient _aiClient;
+    private readonly IAiSecretStore _aiSecrets;
+    private readonly AiSettingsStore _aiSettings;
+    private readonly Func<string, string?> _aiEnvironment;
+    private readonly AiRequestTracker _aiTracker = new();
+    private CancellationTokenSource? _aiCancellation;
+    private SettingsWindow? _settingsWindow;
     private Forms.NotifyIcon? _trayIcon;
     private Forms.ContextMenuStrip? _trayMenu;
     private bool _filesReady;
     private bool _suppressTextChanged;
+    private bool _aiShowing;
     private bool _exiting;
     private long _ignoreDeactivateUntil;
 
@@ -36,6 +44,11 @@ public partial class MainWindow : Window
         _core = new KeyrivenCoreBridge(AppCatalog.UsagePath());
         _viewModel = new LauncherViewModel(_core);
         _viewModel.AnnounceRequested += Announce;
+        AiRuntimeEnvironment.Prepare();
+        _aiEnvironment = AiRuntimeEnvironment.Lookup;
+        _aiClient = new AiClient();
+        _aiSecrets = new AiCredentialStore();
+        _aiSettings = new AiSettingsStore();
         DataContext = _viewModel;
 
         SourceInitialized += MainWindow_SourceInitialized;
@@ -136,9 +149,12 @@ public partial class MainWindow : Window
             var menu = new Forms.ContextMenuStrip();
             var openItem = new Forms.ToolStripMenuItem("Open Keyriven");
             openItem.Click += (_, _) => Dispatcher.BeginInvoke(new Action(ShowLauncher));
+            var settingsItem = new Forms.ToolStripMenuItem("Settings…");
+            settingsItem.Click += (_, _) => Dispatcher.BeginInvoke(new Action(OpenSettings));
             var exitItem = new Forms.ToolStripMenuItem("Exit Keyriven");
             exitItem.Click += (_, _) => Dispatcher.BeginInvoke(new Action(ExitApplication));
             menu.Items.Add(openItem);
+            menu.Items.Add(settingsItem);
             menu.Items.Add(new Forms.ToolStripSeparator());
             menu.Items.Add(exitItem);
 
@@ -189,6 +205,7 @@ public partial class MainWindow : Window
         }
         ApplyTheme();
         _ignoreDeactivateUntil = Environment.TickCount64 + 250;
+        CancelAi();
         _suppressTextChanged = true;
         SearchBox.Text = string.Empty;
         _suppressTextChanged = false;
@@ -211,6 +228,7 @@ public partial class MainWindow : Window
         {
             return;
         }
+        CancelAi();
         Hide();
         _suppressTextChanged = true;
         SearchBox.Text = string.Empty;
@@ -309,6 +327,10 @@ public partial class MainWindow : Window
 
     private void RefreshResults(string? preserveSelectionId)
     {
+        if (_aiShowing)
+        {
+            return;
+        }
         _viewModel.Refresh(
             SearchBox.Text,
             filesReady: _filesReady,
@@ -325,6 +347,7 @@ public partial class MainWindow : Window
         {
             return;
         }
+        CancelAi();
         RefreshResults(preserveSelectionId: null);
     }
 
@@ -396,6 +419,11 @@ public partial class MainWindow : Window
                 _viewModel.MoveSelection(-1);
                 e.Handled = true;
             }
+            else if (e.Key == Key.OemComma)
+            {
+                OpenSettings();
+                e.Handled = true;
+            }
         }
     }
 
@@ -438,6 +466,9 @@ public partial class MainWindow : Window
                     ShowError("Could not open " + result.Title, "The item may have been moved or removed.");
                 }
                 break;
+            case "ask_ai":
+                SubmitAi(result.Value);
+                break;
             case "copy":
                 try
                 {
@@ -449,6 +480,148 @@ public partial class MainWindow : Window
                     ShowError("Could not copy the result", ex.Message);
                 }
                 break;
+        }
+    }
+
+    // MARK: - BYOK AI and settings
+
+    private void OpenSettings()
+    {
+        if (_exiting)
+        {
+            return;
+        }
+        if (IsVisible)
+        {
+            HideLauncher();
+        }
+        else
+        {
+            CancelAi();
+        }
+        if (_settingsWindow is null)
+        {
+            _settingsWindow = new SettingsWindow(_aiSettings, _aiSecrets, _aiEnvironment);
+            _settingsWindow.Closed += (_, _) => _settingsWindow = null;
+        }
+        _settingsWindow.Show();
+        _settingsWindow.Activate();
+        _settingsWindow.Focus();
+    }
+
+    private void CancelAi()
+    {
+        _aiTracker.Invalidate();
+        var cancellation = _aiCancellation;
+        _aiCancellation = null;
+        if (cancellation is not null)
+        {
+            cancellation.Cancel();
+            cancellation.Dispose();
+        }
+        _aiShowing = false;
+    }
+
+    private void SubmitAi(string question)
+    {
+        if (string.IsNullOrWhiteSpace(question) || _aiTracker.IsPending)
+        {
+            return;
+        }
+        var submittedText = SearchBox.Text;
+        var query = submittedText.Trim();
+        if (!query.StartsWith('?'))
+        {
+            return;
+        }
+        var config = AiConfigResolver.Resolve(_aiSettings.Load(), _aiSecrets, _aiEnvironment);
+        if (string.IsNullOrWhiteSpace(config.ApiKey))
+        {
+            _aiShowing = true;
+            _viewModel.ShowAiFailure(KeyrivenAi.MissingKeyMessage);
+            Announce("AI request failed. " + KeyrivenAi.MissingKeyMessage);
+            return;
+        }
+        var generation = _aiTracker.Begin();
+        _aiShowing = true;
+        _viewModel.ShowAiPending();
+        Announce("Asking AI provider.");
+        var cancellation = new CancellationTokenSource();
+        _aiCancellation = cancellation;
+        _ = RunAiAsync(query, config, generation, submittedText, cancellation);
+    }
+
+    private async Task RunAiAsync(
+        string query,
+        AiConfig config,
+        ulong generation,
+        string submittedText,
+        CancellationTokenSource cancellation)
+    {
+        try
+        {
+            var answer = await _aiClient.AskAsync(query, config, cancellation.Token).ConfigureAwait(false);
+            _ = Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (!ReferenceEquals(_aiCancellation, cancellation)
+                    || !_aiTracker.Complete(generation))
+                {
+                    return;
+                }
+                _aiCancellation = null;
+                cancellation.Dispose();
+                if (SearchBox.Text != submittedText)
+                {
+                    return;
+                }
+                _aiShowing = true;
+                _viewModel.ShowAiAnswer(answer);
+                Announce("AI answer ready. Press Enter to copy.");
+            }));
+        }
+        catch (OperationCanceledException)
+        {
+            // Query change/hide cancelled the request; stale completions are ignored.
+        }
+        catch (AiException ex)
+        {
+            _ = Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (!ReferenceEquals(_aiCancellation, cancellation)
+                    || !_aiTracker.Complete(generation))
+                {
+                    return;
+                }
+                _aiCancellation = null;
+                cancellation.Dispose();
+                if (SearchBox.Text != submittedText)
+                {
+                    return;
+                }
+                _aiShowing = true;
+                _viewModel.ShowAiFailure(ex.Message);
+                Announce("AI request failed. " + ex.Message);
+            }));
+        }
+        catch (Exception)
+        {
+            _ = Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (!ReferenceEquals(_aiCancellation, cancellation)
+                    || !_aiTracker.Complete(generation))
+                {
+                    return;
+                }
+                _aiCancellation = null;
+                cancellation.Dispose();
+                if (SearchBox.Text != submittedText)
+                {
+                    return;
+                }
+                _aiShowing = true;
+                _viewModel.ShowAiFailure("AI request failed: unexpected error");
+                Announce("AI request failed: unexpected error");
+            }));
         }
     }
 
@@ -499,7 +672,7 @@ public partial class MainWindow : Window
     {
         if (e.PropertyName is nameof(SystemParameters.HighContrast) or nameof(SystemParameters.WorkArea))
         {
-            Dispatcher.BeginInvoke(new Action(() =>
+            _ = Dispatcher.BeginInvoke(new Action(() =>
             {
                 if (!IsVisible)
                 {
@@ -541,6 +714,10 @@ public partial class MainWindow : Window
         }
         _exiting = true;
         SystemParameters.StaticPropertyChanged -= SystemParameters_StaticPropertyChanged;
+        CancelAi();
+        _settingsWindow?.Close();
+        _settingsWindow = null;
+        _aiClient.Dispose();
         _hotkey.Dispose();
         if (_trayIcon is not null)
         {

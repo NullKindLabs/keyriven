@@ -79,6 +79,17 @@ internal static class CoreInterop
         [MarshalAs(UnmanagedType.LPUTF8Str)] string identifier,
         ulong nowEpochSecs);
 
+    [DllImport(LibraryName, EntryPoint = "keyriven_core_ai_defaults", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr keyriven_core_ai_defaults();
+
+    [DllImport(LibraryName, EntryPoint = "keyriven_core_ai_prepare", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr keyriven_core_ai_prepare(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string requestJson);
+
+    [DllImport(LibraryName, EntryPoint = "keyriven_core_ai_parse_response", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr keyriven_core_ai_parse_response(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string responseBody);
+
     [DllImport(LibraryName, EntryPoint = "keyriven_core_string_free", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     internal static extern void keyriven_core_string_free(IntPtr value);
 }

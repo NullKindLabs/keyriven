@@ -68,6 +68,53 @@ final class KeyrivenCoreTests: XCTestCase {
         XCTAssertEqual(shell.results[0].resultAction, .none)
     }
 
+    func testAiRoutingAndPortableShapingStayOffline() throws {
+        let core = try KeyrivenCore()
+        let submit = try core.search(query: "? what is 2+2", files: [], filesReady: true, now: 1_760_000_000)
+        XCTAssertEqual(submit.mode, "ai")
+        XCTAssertNil(submit.fileQuery)
+        let row = try XCTUnwrap(submit.results.first)
+        XCTAssertEqual(row.id, "ai:submit")
+        XCTAssertEqual(row.resultKind, .ai)
+        XCTAssertEqual(row.title, "Ask AI")
+        XCTAssertEqual(row.resultAction, .askAi)
+        XCTAssertTrue(row.actionable)
+        XCTAssertEqual(row.value, "what is 2+2")
+
+        let bare = try core.search(query: "?", files: [], filesReady: true, now: 1_760_000_000)
+        XCTAssertEqual(bare.mode, "hint")
+        XCTAssertNil(bare.fileQuery)
+        XCTAssertTrue(bare.results.allSatisfy { !$0.actionable })
+
+        let defaults = try KeyrivenAi.defaults()
+        XCTAssertFalse(defaults.baseUrl.isEmpty)
+        XCTAssertEqual(defaults.model, "gpt-4o-mini")
+
+        let prepared = try KeyrivenAi.prepare(
+            query: "? what is 2+2?",
+            baseUrl: "https://api.example.test/v1/",
+            model: "mock-model"
+        )
+        XCTAssertEqual(prepared.question, "what is 2+2?")
+        XCTAssertEqual(prepared.endpoint, "https://api.example.test/v1/chat/completions")
+        XCTAssertTrue(prepared.bodyJson.contains("mock-model"))
+        XCTAssertTrue(prepared.bodyJson.contains("what is 2+2?"))
+
+        let answer = try KeyrivenAi.parseResponse(
+            #"{"choices":[{"message":{"role":"assistant","content":"  Mock answer: 4  "}}]}"#
+        )
+        XCTAssertEqual(answer, "Mock answer: 4")
+
+        XCTAssertThrowsError(try KeyrivenAi.prepare(query: "?", baseUrl: "", model: "")) { error in
+            XCTAssertTrue((error as? KeyrivenAiFailure)?.message.contains("after '?'") ?? false)
+        }
+        XCTAssertThrowsError(try KeyrivenAi.parseResponse("not json secret-question")) { error in
+            let message = (error as? KeyrivenAiFailure)?.message ?? ""
+            XCTAssertTrue(message.contains("Unexpected AI response"))
+            XCTAssertFalse(message.contains("secret-question"))
+        }
+    }
+
     func testAppRankingAndFrecencyAreOwnedByCore() throws {
         let usage = temporaryUsagePath("frecency")
         defer { try? FileManager.default.removeItem(at: usage.deletingLastPathComponent()) }
