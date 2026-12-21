@@ -1,0 +1,5 @@
+module CKeyrivenCore {
+    header "include/keyriven_core.h"
+    link "keyriven_core"
+    export *
+}

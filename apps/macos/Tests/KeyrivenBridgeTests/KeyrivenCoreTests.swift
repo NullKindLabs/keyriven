@@ -1,0 +1,141 @@
+import Foundation
+import XCTest
+@testable import KeyrivenBridge
+
+final class KeyrivenCoreTests: XCTestCase {
+    private func temporaryUsagePath(_ name: String) -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("keyriven-bridge-tests-\(name)-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("usage.json")
+    }
+
+    private func sampleApps() -> [CoreApp] {
+        [
+            CoreApp(
+                id: "com.apple.Safari",
+                name: "Safari",
+                subtitle: "Application",
+                keywords: ["browser", "web"],
+                iconRef: "/Applications/Safari.app",
+                launchTarget: "/Applications/Safari.app"
+            ),
+            CoreApp(
+                id: "com.apple.Notes",
+                name: "Notes",
+                subtitle: "Application",
+                keywords: ["memo"],
+                iconRef: "/System/Applications/Notes.app",
+                launchTarget: "/System/Applications/Notes.app"
+            ),
+            CoreApp(
+                id: "com.apple.calculator",
+                name: "Calculator",
+                subtitle: "Application",
+                keywords: ["math"],
+                iconRef: "/System/Applications/Calculator.app",
+                launchTarget: "/System/Applications/Calculator.app"
+            ),
+        ]
+    }
+
+    func testVersionIdentifiesSharedCoreAndProtocol() throws {
+        let version = KeyrivenCore.version
+        XCTAssertTrue(version.contains("keyriven-core"), version)
+        XCTAssertTrue(version.contains("jsonl-protocol-1"), version)
+    }
+
+    func testCalculatorAndUnsupportedPrefixesUseRustCore() throws {
+        let core = try KeyrivenCore()
+        try core.setCatalog(sampleApps())
+
+        let calc = try core.search(query: "= 2+2", now: 1_760_000_000)
+        XCTAssertEqual(calc.mode, "calculator")
+        XCTAssertEqual(calc.results.count, 1)
+        XCTAssertEqual(calc.results[0].title, "4")
+        XCTAssertEqual(calc.results[0].resultKind, .calculator)
+        XCTAssertEqual(calc.results[0].resultAction, .copy)
+        XCTAssertEqual(calc.results[0].value, "4")
+        XCTAssertTrue(calc.results[0].actionable)
+        XCTAssertNil(calc.fileQuery)
+
+        let shell = try core.search(query: "> echo nope", now: 1_760_000_000)
+        XCTAssertEqual(shell.mode, "hint")
+        XCTAssertNil(shell.fileQuery)
+        XCTAssertEqual(shell.results.count, 1)
+        XCTAssertEqual(shell.results[0].resultKind, .hint)
+        XCTAssertFalse(shell.results[0].actionable)
+        XCTAssertEqual(shell.results[0].resultAction, .none)
+    }
+
+    func testAppRankingAndFrecencyAreOwnedByCore() throws {
+        let usage = temporaryUsagePath("frecency")
+        defer { try? FileManager.default.removeItem(at: usage.deletingLastPathComponent()) }
+        let core = try KeyrivenCore(usagePath: usage.path)
+        try core.setCatalog(sampleApps())
+
+        let ranked = try core.search(query: "cal", files: [], filesReady: true, now: 1_760_000_000)
+        XCTAssertEqual(ranked.results.first?.title, "Calculator")
+        XCTAssertEqual(ranked.results.first?.resultAction, .launchApp)
+        XCTAssertEqual(ranked.results.first?.value, "/System/Applications/Calculator.app")
+
+        let before = try core.search(query: "", files: [], filesReady: true, now: 1_760_000_000)
+        XCTAssertEqual(before.results.first?.title, "Calculator")
+
+        // Notes starts alphabetically ahead of Safari; one recorded use moves it up.
+        let notes = try XCTUnwrap(rankedApps(core).first { $0.title == "Notes" })
+        XCTAssertTrue(core.recordUse(for: notes, now: 1_760_000_000))
+        let after = try core.search(query: "", files: [], filesReady: true, now: 1_760_000_000)
+        XCTAssertEqual(after.results.first?.title, "Notes")
+        XCTAssertGreaterThan(after.results[0].score, after.results[1].score)
+
+        let raw = try String(contentsOf: usage, encoding: .utf8)
+        XCTAssertFalse(raw.contains("Notes"))
+        XCTAssertFalse(raw.contains("/System/Applications"))
+    }
+
+    func testFileRoutingSpotlightBatchAndIndexedIndex() throws {
+        let core = try KeyrivenCore()
+        try core.setCatalog(sampleApps())
+
+        let pending = try core.search(query: "report", files: [], filesReady: false, now: 1_760_000_000)
+        XCTAssertEqual(pending.mode, "launcher")
+        XCTAssertEqual(pending.fileQuery, "report")
+        XCTAssertFalse(pending.filesReady)
+        XCTAssertEqual(pending.results.first?.resultKind, .hint)
+        XCTAssertFalse(pending.results.first?.actionable ?? true)
+
+        let files = [
+            CoreFile(path: "/Users/demo/Documents/report-final.pdf", subtitle: "File · Documents"),
+            CoreFile(path: "/Users/demo/Documents/unrelated.txt", subtitle: "File · Documents"),
+        ]
+        let ready = try core.search(query: "report", files: files, filesReady: true, now: 1_760_000_000)
+        XCTAssertTrue(ready.filesReady)
+        XCTAssertEqual(ready.results.first?.title, "report-final.pdf")
+        XCTAssertEqual(ready.results.first?.resultKind, .file)
+        XCTAssertEqual(ready.results.first?.resultAction, .openFile)
+        XCTAssertEqual(ready.results.first?.value, "/Users/demo/Documents/report-final.pdf")
+        XCTAssertFalse(ready.results.contains { $0.title == "unrelated.txt" })
+
+        let slash = try core.search(query: "/report", files: files, filesReady: true, now: 1_760_000_000)
+        XCTAssertEqual(slash.mode, "file_only")
+        XCTAssertEqual(slash.fileQuery, "report")
+        XCTAssertTrue(slash.results.allSatisfy { $0.resultKind == .file })
+
+        try core.setFiles(files)
+        let indexed = try core.search(
+            query: "report",
+            files: [],
+            filesReady: true,
+            useIndexedFiles: true,
+            now: 1_760_000_000
+        )
+        XCTAssertEqual(indexed.results.first?.kind, "file")
+        XCTAssertEqual(indexed.results.first?.value, "/Users/demo/Documents/report-final.pdf")
+    }
+
+    private func rankedApps(_ core: KeyrivenCore) throws -> [CoreResult] {
+        let response = try core.search(query: "", files: [], filesReady: true, now: 1_760_000_000)
+        return response.results.filter { $0.resultKind == .app }
+    }
+}

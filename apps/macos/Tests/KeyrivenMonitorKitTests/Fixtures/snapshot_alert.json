@@ -1,0 +1,81 @@
+{
+  "battery": {
+    "capacityPercent": 82.0,
+    "charging": true,
+    "cycleCount": 123,
+    "energyDesignWh": 52.9,
+    "energyFullWh": 48.2,
+    "healthPercent": 91.11531190926276,
+    "present": true,
+    "status": "Charging"
+  },
+  "collectedAt": 1760000080,
+  "cpu": {
+    "cores": 4,
+    "load1": 0.42,
+    "load15": 0.28,
+    "load5": 0.35,
+    "temperatureC": 92.0,
+    "usagePercent": 75.5
+  },
+  "disk": {
+    "freeBytes": 284557225984,
+    "mount": "/",
+    "totalBytes": 512110190592,
+    "usedBytes": 214748364800,
+    "usedPercent": 43.0
+  },
+  "host": {
+    "hostname": "demo-workstation",
+    "kernel": "6.8.0-demo-generic",
+    "os": "Demo Linux 24.04",
+    "uptimeSeconds": 93784
+  },
+  "memory": {
+    "availableBytes": 10737418240,
+    "totalBytes": 17179869184,
+    "usedBytes": 6442450944,
+    "usedPercent": 95.0
+  },
+  "missing": [],
+  "network": {
+    "interfaces": [
+      "eth0",
+      "tailscale0"
+    ],
+    "rxBytesPerSec": 8192.0,
+    "rxBytesTotal": 525336576,
+    "txBytesPerSec": 2048.0,
+    "txBytesTotal": 106954752
+  },
+  "processes": [
+    {
+      "cpuPercent": 42.5,
+      "memoryPercent": 1.220703125,
+      "name": "demo-browser",
+      "pid": 101,
+      "rssBytes": 209715200
+    },
+    {
+      "cpuPercent": 0.0,
+      "memoryPercent": 0.48828125,
+      "name": "worker (pool 2)",
+      "pid": 204,
+      "rssBytes": 83886080
+    },
+    {
+      "cpuPercent": 0.0,
+      "memoryPercent": 0.0244140625,
+      "name": "idle-helper",
+      "pid": 307,
+      "rssBytes": 4194304
+    }
+  ],
+  "schemaVersion": 1,
+  "swap": {
+    "freeBytes": 4294967296,
+    "totalBytes": 4294967296,
+    "usedBytes": 0,
+    "usedPercent": 0.0
+  }
+}

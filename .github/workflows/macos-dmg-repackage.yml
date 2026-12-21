@@ -1,0 +1,106 @@
+name: macOS DMG repackage
+
+# Manual, read-only workflow that repackages an existing public release macOS
+# zip into a read-only DMG without touching tags, releases or assets. The job
+# has read-only contents permission and authenticates only to download the
+# exact release zip + checksum sidecar. Supply the existing release tag, asset
+# filename, expected SHA256 and package version when dispatching.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to read (never modified)
+        required: true
+      zip_name:
+        description: Released macOS zip asset filename
+        required: true
+      zip_sha256:
+        description: Expected SHA256 of the released zip
+        required: true
+      version:
+        description: Package version (CFBundleShortVersionString)
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-dmg-repackage-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  repackage:
+    name: Repackage released zip into verified DMG (read-only)
+    runs-on: macos-15
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ inputs.tag }}
+      ZIP_NAME: ${{ inputs.zip_name }}
+      ZIP_SHA256: ${{ inputs.zip_sha256 }}
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download exact released macOS zip and checksum with read-only token
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          gh release download "$TAG" -R "$GH_REPO" \
+            --pattern "$ZIP_NAME" \
+            --pattern "$ZIP_NAME.sha256" \
+            --dir release
+          ls -l release
+          cat "release/$ZIP_NAME.sha256"
+
+      - name: Verify release asset digest, sidecar checksum and expected zip SHA256
+        run: |
+          set -euo pipefail
+          digest="$(gh api "repos/$GH_REPO/releases/tags/$TAG" \
+            --jq ".assets[] | select(.name == \"$ZIP_NAME\") | .digest")"
+          echo "release asset digest: $digest"
+          if [ "$digest" != "sha256:$ZIP_SHA256" ]; then
+            echo "error: release asset digest '$digest' does not match expected sha256:$ZIP_SHA256" >&2
+            exit 1
+          fi
+          ( cd release && shasum -a 256 -c "$ZIP_NAME.sha256" )
+          actual="$(shasum -a 256 "release/$ZIP_NAME" | awk '{print $1}')"
+          if [ "$actual" != "$ZIP_SHA256" ]; then
+            echo "error: downloaded zip sha256 $actual != expected $ZIP_SHA256" >&2
+            exit 1
+          fi
+          echo "verified released zip sha256: $actual"
+
+      - name: Repackage zip into DMG, verify read-only mount, identical app, signature and smoke
+        run: |
+          set -euo pipefail
+          ./scripts/macos-dmg.sh \
+            --zip "release/$ZIP_NAME" \
+            --expected-sha256 "$ZIP_SHA256" \
+            --version "$VERSION" \
+            --dist-dir dist
+          DMG="dist/Keyriven-${VERSION}-macos-universal-unsigned.dmg"
+          ./scripts/macos-dmg-smoke.sh \
+            --dmg "$DMG" \
+            --zip "release/$ZIP_NAME" \
+            --zip-sha256 "$ZIP_SHA256" \
+            --version "$VERSION"
+          ( cd dist && shasum -a 256 -c "Keyriven-${VERSION}-macos-universal-unsigned.dmg.sha256" )
+          ls -l dist
+
+      - name: Upload repackaged DMG and checksum (no release writes)
+        uses: actions/upload-artifact@v4
+        with:
+          name: keyriven-macos-dmg-repackage
+          path: |
+            dist/Keyriven-*-macos-universal-unsigned.dmg
+            dist/Keyriven-*-macos-universal-unsigned.dmg.sha256
+          if-no-files-found: error
+          retention-days: 14

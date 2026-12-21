@@ -1,0 +1,28 @@
+{
+  "collectedAt": 1760000040,
+  "cpu": {
+    "cores": 2,
+    "load1": 0.1,
+    "load15": 0.02,
+    "load5": 0.05,
+    "usagePercent": 3.5
+  },
+  "host": {
+    "hostname": "minimal-host",
+    "kernel": "6.1.0",
+    "os": "Linux",
+    "uptimeSeconds": null
+  },
+  "missing": [
+    "uptime",
+    "memory",
+    "swap",
+    "cpu.temperatureC",
+    "battery",
+    "disk",
+    "network",
+    "processes"
+  ],
+  "processes": [],
+  "schemaVersion": 1
+}

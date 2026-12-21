@@ -1,0 +1,59 @@
+import AppKit
+import KeyrivenBridge
+
+/// Real macOS icons for apps and files, plus SF Symbols for calculator and
+/// hint rows. Images are cached by icon reference for fast scrolling updates.
+final class IconProvider {
+    static let shared = IconProvider()
+
+    private var cache: [String: NSImage] = [:]
+    private let iconSize = NSSize(width: 32, height: 32)
+
+    private lazy var calculatorImage: NSImage? = {
+        let configuration = NSImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
+        return NSImage(systemSymbolName: "plus.forwardslash.minus", accessibilityDescription: "Calculator")?
+            .withSymbolConfiguration(configuration)
+    }()
+
+    private lazy var hintImage: NSImage? = {
+        let configuration = NSImage.SymbolConfiguration(pointSize: 18, weight: .medium)
+        return NSImage(systemSymbolName: "info.circle", accessibilityDescription: "Information")?
+            .withSymbolConfiguration(configuration)
+    }()
+
+    private lazy var monitorImage: NSImage? = {
+        let configuration = NSImage.SymbolConfiguration(pointSize: 18, weight: .medium)
+        return NSImage(systemSymbolName: "waveform.path.ecg", accessibilityDescription: "Monitor")?
+            .withSymbolConfiguration(configuration)
+    }()
+
+    func icon(for result: CoreResult) -> NSImage? {
+        switch result.resultKind {
+        case .calculator:
+            return calculatorImage
+        case .hint:
+            return hintImage
+        case .app, .file:
+            return fileSystemIcon(for: result)
+        }
+    }
+
+    private func fileSystemIcon(for result: CoreResult) -> NSImage? {
+        if result.iconRef == NativeApp.monitorCommandIconRef {
+            return monitorImage
+        }
+        let path = result.iconRef.isEmpty ? result.value : result.iconRef
+        guard !path.isEmpty else { return nil }
+        let key = "\(result.kind):\(path)"
+        if let cached = cache[key] {
+            return cached
+        }
+        let image = NSWorkspace.shared.icon(forFile: path)
+        image.size = iconSize
+        if cache.count > 256 {
+            cache.removeAll()
+        }
+        cache[key] = image
+        return image
+    }
+}

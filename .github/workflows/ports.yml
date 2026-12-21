@@ -1,0 +1,121 @@
+name: Native ports
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ports-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Shared Rust core (Linux regression)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check shared core, header sync and Linux engine
+        env:
+          CARGO_BUILD_JOBS: "1"
+        run: ./scripts/ports-core-check.sh
+
+  macos:
+    name: macOS build, DMG and smoke (unsigned)
+    # macos-14 was retired by GitHub on 2026-11-02. macos-15 is the supported
+    # arm64 image carrying the Xcode/Swift toolchain and standard /usr/bin
+    # tools used below. The build cross-compiles arm64 + x86_64, so the same
+    # workflow also works on macos-15-intel if an Intel host is ever required.
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust (universal macOS targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Show runner architecture, Swift and Xcode versions
+        run: |
+          uname -m
+          xcodebuild -version
+          swift --version
+
+      - name: Build universal app, run Swift bridge tests, package zip and DMG
+        env:
+          CARGO_BUILD_JOBS: "1"
+        run: ./scripts/macos-build.sh
+
+      - name: Smoke test extracted packaged app from zip
+        run: ./scripts/macos-smoke.sh
+
+      - name: Verify read-only DMG mount, app identity, signature and packaged smoke
+        run: ./scripts/macos-dmg-smoke.sh
+
+      - name: Upload unsigned macOS app zip and DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: keyriven-macos-unsigned
+          path: |
+            dist/ports/macos/Keyriven-*-macos-universal-unsigned.zip
+            dist/ports/macos/Keyriven-*-macos-universal-unsigned.zip.sha256
+            dist/ports/macos/Keyriven-*-macos-universal-unsigned.dmg
+            dist/ports/macos/Keyriven-*-macos-universal-unsigned.dmg.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  windows:
+    name: Windows build and smoke (unsigned)
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Set up .NET SDK from global.json
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: apps/windows/global.json
+
+      - name: Build Rust core DLL, test bridges, publish WPF app and zip
+        shell: pwsh
+        env:
+          CARGO_BUILD_JOBS: "1"
+        run: ./scripts/windows-build.ps1
+
+      - name: Smoke test extracted Windows zip
+        shell: pwsh
+        run: ./scripts/windows-smoke.ps1
+
+      - name: Upload unsigned Windows zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: keyriven-windows-unsigned
+          path: |
+            dist/ports/windows/Keyriven-*-windows-x64-unsigned.zip
+            dist/ports/windows/Keyriven-*-windows-x64-unsigned.zip.sha256
+          if-no-files-found: error
+          retention-days: 14

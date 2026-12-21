@@ -1,0 +1,68 @@
+name: Monitor
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: monitor-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Monitor core and Linux helper
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check monitor core, fixtures, alert logic and helper
+        env:
+          CARGO_BUILD_JOBS: "1"
+        run: ./scripts/monitor-check.sh
+
+  macos:
+    name: macOS monitor UI, SSH transport and Swift tests
+    # macos-15 is the supported arm64 runner carrying Xcode/SwiftPM and the
+    # standard /usr/bin tools used by macos-build.sh / macos-smoke.sh.
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust (universal macOS targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Build universal app, run Swift monitor/SSH tests and package
+        env:
+          CARGO_BUILD_JOBS: "1"
+        run: ./scripts/macos-build.sh
+
+      - name: Smoke test extracted packaged app (includes monitor core checks)
+        run: ./scripts/macos-smoke.sh
+
+      - name: Upload unsigned macOS app zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: keyriven-monitor-macos-unsigned
+          path: |
+            dist/ports/macos/Keyriven-*-macos-universal-unsigned.zip
+            dist/ports/macos/Keyriven-*-macos-universal-unsigned.zip.sha256
+          if-no-files-found: error
+          retention-days: 14

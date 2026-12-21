@@ -1,0 +1,841 @@
+//! Pure presentation model for the launcher palette.
+//!
+//! No GTK types live here: row generation, row copy (title/subtitle/meta,
+//! icon choice, enter action), footer hints and the help content are all
+//! plain data, so every mode can be unit-tested without a display.
+
+use crate::catalog::AppEntry;
+use crate::engine::{Action, EngineItem};
+use crate::search::{ai_question, plain_engine_query, rank_apps, route, Route};
+use crate::settings::QuickLink;
+use std::collections::HashMap;
+
+pub const MAX_APP_ROWS: usize = 8;
+pub const MAX_QUICKLINK_ROWS_EMPTY: usize = 6;
+
+/// Design geometry shared by the view and the pure logic.
+pub const CARD_WIDTH: i32 = 660;
+pub const HEADER_HEIGHT: i32 = 76;
+pub const FOOTER_HEIGHT: i32 = 42;
+pub const ROW_MIN_HEIGHT: i32 = 48;
+/// Inner row margins (2px top/bottom) make each compact row 52px tall.
+pub const ROW_V_MARGIN: i32 = 2;
+/// Horizontal inset of the selected row pill inside the card.
+pub const ROW_INSET: i32 = 8;
+/// Inner horizontal padding of a row; `ROW_INSET + ROW_PAD_X` is the
+/// shared 20px gutter used by the header, rows and footer.
+pub const ROW_PAD_X: i32 = 12;
+pub const CONTENT_GUTTER: i32 = ROW_INSET + ROW_PAD_X;
+pub const ICON_BOX: i32 = 32;
+pub const ICON_GAP: i32 = 12;
+/// Left edge of the query text and of result titles (both at the same x).
+pub const TEXT_X: i32 = CONTENT_GUTTER + ICON_BOX + ICON_GAP;
+/// Number of whole result rows visible at rest; never a partial row.
+pub const VISIBLE_ROWS: usize = 6;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowKind {
+    App(String),
+    QuickLink(String, String), // label, url
+    Engine(EngineItem),
+    AiSubmit,
+    AiAnswer(String),
+    Status(String),
+}
+
+impl RowKind {
+    pub fn actionable(&self) -> bool {
+        !matches!(self, RowKind::Status(_))
+    }
+}
+
+/// Snapshot needed to compute result rows for one query.
+#[derive(Clone, Copy)]
+pub struct RowContext<'a> {
+    pub query: &'a str,
+    pub apps: &'a [AppEntry],
+    pub usage: &'a HashMap<String, u64>,
+    pub quicklinks: &'a [QuickLink],
+    pub engine_items: &'a [EngineItem],
+    pub engine_pending: bool,
+    pub engine_notice: Option<&'a str>,
+    pub ai_pending: bool,
+}
+
+/// Compute the rows for the current query. Pure: snapshot in, rows out.
+///
+/// Ordering and routing match the documented behaviour: plain queries search
+/// apps and quicklinks locally, `=`, `>` and `@` go to the engine, `/` is a
+/// plain engine search, and `?` is local BYOK AI submitted only on Enter.
+pub fn compute_rows(ctx: &RowContext<'_>) -> Vec<RowKind> {
+    let query = ctx.query;
+    let q = query.trim();
+    let mut rows: Vec<RowKind> = Vec::new();
+    match route(query) {
+        Route::Ai => {
+            if ai_question(query).is_some() {
+                if ctx.ai_pending {
+                    rows.push(RowKind::Status("Asking AI provider…".to_string()));
+                } else {
+                    rows.push(RowKind::AiSubmit);
+                }
+            } else {
+                rows.push(RowKind::Status(
+                    "Type a question after '?' — press Enter to ask (nothing is sent while typing)"
+                        .to_string(),
+                ));
+            }
+        }
+        Route::Engine => {
+            for item in ctx.engine_items {
+                rows.push(RowKind::Engine(item.clone()));
+            }
+            if ctx.engine_pending {
+                rows.push(RowKind::Status("Asking engine…".to_string()));
+            }
+            if let Some(notice) = ctx.engine_notice {
+                rows.push(RowKind::Status(notice.to_string()));
+            }
+            for app in rank_apps(q, ctx.apps, ctx.usage, MAX_APP_ROWS) {
+                rows.push(RowKind::App(app.id.clone()));
+            }
+        }
+        Route::EnginePlain => {
+            // `/` file/command search: the stripped plain query goes to the
+            // engine. Empty remainders and remainders starting with a
+            // special prefix (= > @ ? /) are never forwarded — hint only.
+            match plain_engine_query(query) {
+                Some(plain) => {
+                    for item in ctx.engine_items {
+                        rows.push(RowKind::Engine(item.clone()));
+                    }
+                    if ctx.engine_pending {
+                        rows.push(RowKind::Status("Asking engine…".to_string()));
+                    }
+                    if let Some(notice) = ctx.engine_notice {
+                        rows.push(RowKind::Status(notice.to_string()));
+                    }
+                    for app in rank_apps(plain, ctx.apps, ctx.usage, MAX_APP_ROWS) {
+                        rows.push(RowKind::App(app.id.clone()));
+                    }
+                }
+                None => {
+                    rows.push(RowKind::Status(
+                        "Type a file or command name after '/' — e.g. /report (plain engine search; '/' alone or a name starting with =, >, @, ? or / is never sent)"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        Route::Local => {
+            for app in rank_apps(q, ctx.apps, ctx.usage, MAX_APP_ROWS) {
+                rows.push(RowKind::App(app.id.clone()));
+            }
+            if q.is_empty() {
+                for ql in ctx.quicklinks.iter().take(MAX_QUICKLINK_ROWS_EMPTY) {
+                    rows.push(RowKind::QuickLink(ql.label.clone(), ql.url.clone()));
+                }
+            } else {
+                for ql in ctx.quicklinks {
+                    if crate::search::fuzzy_score(q, &ql.label).is_some()
+                        || crate::search::fuzzy_score(q, &ql.url).is_some()
+                    {
+                        rows.push(RowKind::QuickLink(ql.label.clone(), ql.url.clone()));
+                    }
+                }
+            }
+        }
+    }
+    if rows.is_empty() {
+        rows.push(RowKind::Status(
+            "No results — try an app name, /file, =2+2, >command, @tool, or ? a question"
+                .to_string(),
+        ));
+    }
+    rows
+}
+
+/// What Enter does on the selected row. The footer shows this label next to
+/// a real keycap, so it must always match the action exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnterAction {
+    Open,
+    Copy,
+    View,
+    Review,
+    AskAi,
+    ViewAnswer,
+}
+
+impl EnterAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            EnterAction::Open => "Open",
+            EnterAction::Copy => "Copy",
+            EnterAction::View => "View",
+            EnterAction::Review => "Review",
+            EnterAction::AskAi => "Ask AI",
+            EnterAction::ViewAnswer => "View answer",
+        }
+    }
+
+    /// Short column label shown at the trailing edge of a row.
+    pub fn meta(self) -> Option<&'static str> {
+        match self {
+            EnterAction::Open => None,
+            EnterAction::Copy => Some("Copy"),
+            EnterAction::View => Some("View"),
+            EnterAction::Review => Some("Review"),
+            EnterAction::AskAi => Some("AI"),
+            EnterAction::ViewAnswer => Some("AI"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FooterHint {
+    pub label: &'static str,
+    pub keycap: &'static str,
+}
+
+/// Context-aware footer hint: the selected row's real action with an Enter
+/// keycap, or a truthful Close hint when nothing is actionable.
+pub fn footer_hint(action: Option<EnterAction>) -> FooterHint {
+    match action {
+        Some(action) => FooterHint {
+            label: action.label(),
+            keycap: "↵",
+        },
+        None => FooterHint {
+            label: "Close",
+            keycap: "Esc",
+        },
+    }
+}
+
+/// How a row's leading icon should be drawn. App rows use real theme or file
+/// icons and fall back to a monogram tile when the icon is missing; other
+/// rows use a themed symbolic icon when available, else a typographic tile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowIcon {
+    App {
+        name: Option<String>,
+        monogram: String,
+    },
+    Symbolic {
+        candidates: &'static [&'static str],
+        fallback: String,
+    },
+    Monogram(String),
+    None,
+}
+
+const WEB_ICONS: &[&str] = &["web-browser-symbolic"];
+const TEXT_ICONS: &[&str] = &["text-x-generic-symbolic"];
+const RUN_ICONS: &[&str] = &["system-run-symbolic"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowCopy {
+    pub icon: RowIcon,
+    pub title: String,
+    pub subtitle: Option<String>,
+    /// Long, meaningful subtitles (confirmations, hints) wrap in full
+    /// instead of being ellipsized or truncated.
+    pub subtitle_wrap: bool,
+    pub meta: Option<&'static str>,
+    pub action: Option<EnterAction>,
+    pub accessible: String,
+}
+
+/// First alphanumeric character of a name, uppercased; `?` for names with
+/// no letters or digits. Always a single safe ASCII glyph.
+pub fn monogram_for(name: &str) -> String {
+    name.chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| "?".to_string())
+}
+
+fn accessible_label(
+    title: &str,
+    subtitle: Option<&str>,
+    meta: Option<&str>,
+    action: Option<EnterAction>,
+) -> String {
+    let mut parts = vec![title.to_string()];
+    if let Some(s) = subtitle {
+        parts.push(s.to_string());
+    }
+    if let Some(m) = meta {
+        parts.push(m.to_string());
+    }
+    if let Some(a) = action {
+        parts.push(format!("Enter: {}", a.label()));
+    }
+    parts.join(". ")
+}
+
+/// Build the visible copy for one row. Apps stay single-line with a quiet
+/// "Application" type label (no repetitive GenericName/Comment), while
+/// engine, AI, quicklink and status rows keep their meaningful subtitles.
+pub fn row_copy(kind: &RowKind, apps: &[AppEntry]) -> RowCopy {
+    match kind {
+        RowKind::App(id) => {
+            let app = apps.iter().find(|a| &a.id == id);
+            let (title, icon_name) = match app {
+                Some(a) => (a.name.clone(), a.icon_name.clone()),
+                None => (id.clone(), None),
+            };
+            let icon = RowIcon::App {
+                name: icon_name,
+                monogram: monogram_for(&title),
+            };
+            let meta = Some("Application");
+            let action = Some(EnterAction::Open);
+            RowCopy {
+                icon,
+                accessible: accessible_label(&title, None, meta, action),
+                title,
+                subtitle: None,
+                subtitle_wrap: false,
+                meta,
+                action,
+            }
+        }
+        RowKind::QuickLink(label, url) => {
+            let icon = RowIcon::Symbolic {
+                candidates: WEB_ICONS,
+                fallback: monogram_for(label),
+            };
+            let meta = Some("Quicklink");
+            let action = Some(EnterAction::Open);
+            let subtitle = (!url.is_empty()).then(|| url.clone());
+            RowCopy {
+                icon,
+                accessible: accessible_label(label, subtitle.as_deref(), meta, action),
+                title: label.clone(),
+                subtitle,
+                subtitle_wrap: false,
+                meta,
+                action,
+            }
+        }
+        RowKind::Engine(item) => {
+            let (icon, action) = match item.action {
+                Action::Copy => (RowIcon::Monogram("=".to_string()), EnterAction::Copy),
+                Action::Display => (
+                    RowIcon::Symbolic {
+                        candidates: TEXT_ICONS,
+                        fallback: monogram_for(&item.title),
+                    },
+                    EnterAction::View,
+                ),
+                Action::Confirm => (
+                    RowIcon::Symbolic {
+                        candidates: RUN_ICONS,
+                        fallback: ">".to_string(),
+                    },
+                    EnterAction::Review,
+                ),
+            };
+            let meta = action.meta();
+            let subtitle = (!item.subtitle.is_empty()).then(|| item.subtitle.clone());
+            // Confirmation rows must show their full details (the command or
+            // tool description) before the user commits; wrap instead of
+            // clipping. Other engine subtitles stay compact single-line.
+            let subtitle_wrap = item.action == Action::Confirm;
+            RowCopy {
+                icon,
+                accessible: accessible_label(&item.title, subtitle.as_deref(), meta, Some(action)),
+                title: item.title.clone(),
+                subtitle,
+                subtitle_wrap,
+                meta,
+                action: Some(action),
+            }
+        }
+        RowKind::AiSubmit => {
+            let title = "Ask AI".to_string();
+            let subtitle =
+                "Sent only when you press Enter, to your configured provider".to_string();
+            let meta = EnterAction::AskAi.meta();
+            let action = Some(EnterAction::AskAi);
+            RowCopy {
+                icon: RowIcon::Monogram("?".to_string()),
+                accessible: accessible_label(&title, Some(&subtitle), meta, action),
+                title,
+                subtitle: Some(subtitle),
+                subtitle_wrap: true,
+                meta,
+                action,
+            }
+        }
+        RowKind::AiAnswer(_) => {
+            let title = "AI answer".to_string();
+            let subtitle = "Press Enter to view".to_string();
+            let meta = EnterAction::ViewAnswer.meta();
+            let action = Some(EnterAction::ViewAnswer);
+            RowCopy {
+                icon: RowIcon::Monogram("?".to_string()),
+                accessible: accessible_label(&title, Some(&subtitle), meta, action),
+                title,
+                subtitle: Some(subtitle),
+                subtitle_wrap: false,
+                meta,
+                action,
+            }
+        }
+        RowKind::Status(text) => RowCopy {
+            icon: RowIcon::None,
+            title: text.clone(),
+            accessible: text.clone(),
+            subtitle: None,
+            subtitle_wrap: true,
+            meta: None,
+            action: None,
+        },
+    }
+}
+
+/// Prefix help content. Every entry mirrors the routing table in
+/// `docs/desktop.md`; examples are real inputs and keycaps are literal keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HelpEntry {
+    pub key: &'static str,
+    pub title: &'static str,
+    pub example: &'static str,
+}
+
+pub const HELP_ENTRIES: &[HelpEntry] = &[
+    HelpEntry {
+        key: "/",
+        title: "Files",
+        example: "/report.txt",
+    },
+    HelpEntry {
+        key: "=",
+        title: "Calculator",
+        example: "= 2 + 2",
+    },
+    HelpEntry {
+        key: ">",
+        title: "Shell, asks first",
+        example: "> ls -la",
+    },
+    HelpEntry {
+        key: "@",
+        title: "MCP tool",
+        example: "@tool {\"x\": 1}",
+    },
+    HelpEntry {
+        key: "?",
+        title: "Ask AI on Enter",
+        example: "? explain this",
+    },
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HelpShortcut {
+    pub keycap: &'static str,
+    pub label: &'static str,
+}
+
+pub const HELP_SHORTCUTS: &[HelpShortcut] = &[
+    HelpShortcut {
+        keycap: "↑↓",
+        label: "Move",
+    },
+    HelpShortcut {
+        keycap: "↵",
+        label: "Action",
+    },
+    HelpShortcut {
+        keycap: "Esc",
+        label: "Close",
+    },
+    HelpShortcut {
+        keycap: "Ctrl+,",
+        label: "Settings",
+    },
+];
+
+/// User-visible brand name and tagline. Internal identifiers (crate/binary
+/// names, app id, file names) stay unchanged until integration.
+pub const BRAND_NAME: &str = "Keyriven";
+pub const BRAND_TAGLINE: &str = "Everything within reach.";
+
+pub const HELP_NOTE: &str = "Files, calculator, shell and MCP use the Keyriven engine.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::validate_url;
+
+    fn app(name: &str, generic: &str, comment: &str) -> AppEntry {
+        AppEntry {
+            id: format!("{name}.desktop"),
+            name: name.to_string(),
+            generic_name: generic.to_string(),
+            comment: comment.to_string(),
+            icon_name: Some(format!("{name}-icon")),
+            exec_name: name.to_lowercase(),
+            keywords: vec![],
+            categories: vec![],
+        }
+    }
+
+    fn item(title: &str, subtitle: &str, action: Action, value: &str) -> EngineItem {
+        EngineItem {
+            title: title.to_string(),
+            subtitle: subtitle.to_string(),
+            action,
+            value: value.to_string(),
+        }
+    }
+
+    fn quicklinks() -> Vec<QuickLink> {
+        vec![
+            QuickLink {
+                label: "GitHub".to_string(),
+                url: "https://github.com".to_string(),
+            },
+            QuickLink {
+                label: "Docs".to_string(),
+                url: "https://example.com/docs".to_string(),
+            },
+        ]
+    }
+
+    #[test]
+    fn empty_query_lists_apps_then_quicklinks_without_manual_tip() {
+        let apps = vec![
+            app("Calculator", "Calculator", "Do math"),
+            app("Files", "File Manager", "Browse files"),
+        ];
+        let usage = HashMap::new();
+        let qls = quicklinks();
+        let ctx = RowContext {
+            query: "",
+            apps: &apps,
+            usage: &usage,
+            quicklinks: &qls,
+            engine_items: &[],
+            engine_pending: false,
+            engine_notice: None,
+            ai_pending: false,
+        };
+        let rows = compute_rows(&ctx);
+        assert_eq!(
+            rows,
+            vec![
+                RowKind::App("Calculator.desktop".to_string()),
+                RowKind::App("Files.desktop".to_string()),
+                RowKind::QuickLink("GitHub".to_string(), "https://github.com".to_string()),
+                RowKind::QuickLink("Docs".to_string(), "https://example.com/docs".to_string()),
+            ]
+        );
+        assert!(rows.iter().all(|r| !matches!(r, RowKind::Status(_))));
+    }
+
+    #[test]
+    fn all_modes_still_produce_rows() {
+        let apps = vec![app("Terminal", "Terminal", "Run commands")];
+        let usage = HashMap::new();
+        let qls = quicklinks();
+        let items = vec![item("4", "Calculator", Action::Copy, "4")];
+
+        // Local filter.
+        let ctx = RowContext {
+            query: "term",
+            apps: &apps,
+            usage: &usage,
+            quicklinks: &qls,
+            engine_items: &[],
+            engine_pending: false,
+            engine_notice: None,
+            ai_pending: false,
+        };
+        assert_eq!(
+            compute_rows(&ctx),
+            vec![RowKind::App("Terminal.desktop".to_string())]
+        );
+
+        // Engine (`=`, `>`, `@`).
+        let ctx = RowContext {
+            query: "= 2+2",
+            apps: &apps,
+            usage: &usage,
+            quicklinks: &qls,
+            engine_items: &items,
+            engine_pending: false,
+            engine_notice: None,
+            ai_pending: false,
+        };
+        let rows = compute_rows(&ctx);
+        assert_eq!(rows[0], RowKind::Engine(items[0].clone()));
+
+        // Engine pending and notice rows.
+        let ctx = RowContext {
+            query: "> ls",
+            apps: &apps,
+            usage: &usage,
+            quicklinks: &qls,
+            engine_items: &[],
+            engine_pending: true,
+            engine_notice: Some("Engine unavailable: missing"),
+            ai_pending: false,
+        };
+        let rows = compute_rows(&ctx);
+        assert!(rows.contains(&RowKind::Status("Asking engine…".to_string())));
+        assert!(rows.contains(&RowKind::Status("Engine unavailable: missing".to_string())));
+
+        // Plain engine search via `/`, and the invalid `/=` refusal.
+        let ctx = RowContext {
+            query: "/report.txt",
+            apps: &apps,
+            usage: &usage,
+            quicklinks: &qls,
+            engine_items: &items,
+            engine_pending: false,
+            engine_notice: None,
+            ai_pending: false,
+        };
+        assert_eq!(compute_rows(&ctx)[0], RowKind::Engine(items[0].clone()));
+        let ctx = RowContext {
+            query: "/=2+2",
+            apps: &apps,
+            usage: &usage,
+            quicklinks: &qls,
+            engine_items: &items,
+            engine_pending: false,
+            engine_notice: None,
+            ai_pending: false,
+        };
+        let rows = compute_rows(&ctx);
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(&rows[0], RowKind::Status(text) if text.contains("after '/'")));
+
+        // AI submit, pending and bare-question hint.
+        let ctx = RowContext {
+            query: "? why is the sky blue",
+            apps: &apps,
+            usage: &usage,
+            quicklinks: &qls,
+            engine_items: &[],
+            engine_pending: false,
+            engine_notice: None,
+            ai_pending: false,
+        };
+        assert_eq!(compute_rows(&ctx), vec![RowKind::AiSubmit]);
+        let ctx = RowContext {
+            ai_pending: true,
+            ..ctx
+        };
+        assert_eq!(
+            compute_rows(&ctx),
+            vec![RowKind::Status("Asking AI provider…".to_string())]
+        );
+        let ctx = RowContext {
+            query: "?",
+            ai_pending: false,
+            ..ctx
+        };
+        let rows = compute_rows(&ctx);
+        assert!(matches!(&rows[0], RowKind::Status(text) if text.contains("Type a question")));
+
+        // No results message.
+        let ctx = RowContext {
+            query: "zzzzzz",
+            apps: &apps,
+            usage: &usage,
+            quicklinks: &qls,
+            engine_items: &[],
+            engine_pending: false,
+            engine_notice: None,
+            ai_pending: false,
+        };
+        let rows = compute_rows(&ctx);
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(&rows[0], RowKind::Status(text) if text.starts_with("No results")));
+    }
+
+    #[test]
+    fn app_rows_are_single_line_with_type_label() {
+        let apps = vec![app(
+            "Advanced Network Configuration",
+            "Manage and change your network connection settings",
+            "Manage and change your network connection settings",
+        )];
+        let copy = row_copy(
+            &RowKind::App("Advanced Network Configuration.desktop".to_string()),
+            &apps,
+        );
+        assert_eq!(copy.title, "Advanced Network Configuration");
+        assert_eq!(copy.subtitle, None, "no repetitive GenericName/Comment");
+        assert_eq!(copy.meta, Some("Application"));
+        assert_eq!(copy.action, Some(EnterAction::Open));
+        assert_eq!(
+            copy.icon,
+            RowIcon::App {
+                name: Some("Advanced Network Configuration-icon".to_string()),
+                monogram: "A".to_string(),
+            }
+        );
+        assert!(copy.accessible.contains("Advanced Network Configuration"));
+        assert!(copy.accessible.contains("Enter: Open"));
+    }
+
+    #[test]
+    fn confirm_rows_preserve_full_details_and_wrap() {
+        let long = "rm -rf ./build-cache --verbose # full command shown before confirming";
+        let engine_item = item("Run command?", long, Action::Confirm, "tok-1");
+        let copy = row_copy(&RowKind::Engine(engine_item.clone()), &[]);
+        assert_eq!(copy.title, "Run command?");
+        assert_eq!(copy.subtitle.as_deref(), Some(long));
+        assert!(
+            copy.subtitle_wrap,
+            "confirmation details must not be clipped"
+        );
+        assert_eq!(copy.meta, Some("Review"));
+        assert_eq!(copy.action, Some(EnterAction::Review));
+        assert!(copy.accessible.contains(long));
+        // Enter only opens the confirmation dialog; footer says Review.
+        let hint = footer_hint(copy.action);
+        assert_eq!(hint.label, "Review");
+        assert_eq!(hint.keycap, "↵");
+    }
+
+    #[test]
+    fn engine_and_quicklink_rows_keep_meaningful_subtitles() {
+        let copy_item = item("4", "Calculator", Action::Copy, "4");
+        let copy = row_copy(&RowKind::Engine(copy_item), &[]);
+        assert_eq!(copy.title, "4");
+        assert_eq!(copy.subtitle.as_deref(), Some("Calculator"));
+        assert_eq!(copy.icon, RowIcon::Monogram("=".to_string()));
+        assert_eq!(copy.action, Some(EnterAction::Copy));
+        assert_eq!(footer_hint(copy.action).label, "Copy");
+
+        let display = item(
+            "report.txt",
+            "File · docs",
+            Action::Display,
+            "/home/me/docs/report.txt",
+        );
+        let copy = row_copy(&RowKind::Engine(display), &[]);
+        assert_eq!(copy.subtitle.as_deref(), Some("File · docs"));
+        assert!(!copy.subtitle_wrap);
+        assert_eq!(copy.action, Some(EnterAction::View));
+
+        let copy = row_copy(
+            &RowKind::QuickLink("Docs".to_string(), "https://example.com/docs".to_string()),
+            &[],
+        );
+        assert_eq!(copy.title, "Docs");
+        assert_eq!(copy.subtitle.as_deref(), Some("https://example.com/docs"));
+        assert_eq!(copy.meta, Some("Quicklink"));
+        assert_eq!(copy.action, Some(EnterAction::Open));
+        assert_eq!(
+            copy.icon,
+            RowIcon::Symbolic {
+                candidates: WEB_ICONS,
+                fallback: "D".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn ai_rows_are_explicit_about_submission() {
+        let submit = row_copy(&RowKind::AiSubmit, &[]);
+        assert_eq!(submit.title, "Ask AI");
+        assert_eq!(submit.action, Some(EnterAction::AskAi));
+        assert!(submit
+            .subtitle
+            .as_deref()
+            .unwrap_or("")
+            .contains("press Enter"));
+        let answer = row_copy(&RowKind::AiAnswer("42".to_string()), &[]);
+        assert_eq!(answer.title, "AI answer");
+        assert_eq!(answer.action, Some(EnterAction::ViewAnswer));
+        assert_eq!(footer_hint(answer.action).label, "View answer");
+    }
+
+    #[test]
+    fn footer_hint_is_contextual_and_never_misleading() {
+        let cases = [
+            (Some(EnterAction::Open), "Open", "↵"),
+            (Some(EnterAction::Copy), "Copy", "↵"),
+            (Some(EnterAction::View), "View", "↵"),
+            (Some(EnterAction::Review), "Review", "↵"),
+            (Some(EnterAction::AskAi), "Ask AI", "↵"),
+            (Some(EnterAction::ViewAnswer), "View answer", "↵"),
+            (None, "Close", "Esc"),
+        ];
+        for (action, label, keycap) in cases {
+            let hint = footer_hint(action);
+            assert_eq!(hint.label, label);
+            assert_eq!(hint.keycap, keycap);
+        }
+    }
+
+    #[test]
+    fn status_rows_are_quiet_and_not_actionable() {
+        let copy = row_copy(
+            &RowKind::Status("Engine unavailable: missing".to_string()),
+            &[],
+        );
+        assert!(!RowKind::Status("x".to_string()).actionable());
+        assert_eq!(copy.icon, RowIcon::None);
+        assert_eq!(copy.action, None);
+        assert_eq!(copy.meta, None);
+        assert_eq!(copy.accessible, "Engine unavailable: missing");
+        assert!(RowKind::App("x".to_string()).actionable());
+    }
+
+    #[test]
+    fn monograms_are_single_safe_glyphs() {
+        assert_eq!(monogram_for("calculator"), "C");
+        assert_eq!(monogram_for("  files"), "F");
+        assert_eq!(monogram_for("org.gnome.Calculator"), "O");
+        assert_eq!(monogram_for("123"), "1");
+        assert_eq!(monogram_for(""), "?");
+        assert_eq!(monogram_for("—"), "?");
+    }
+
+    #[test]
+    fn help_entries_cover_every_prefix_with_real_examples() {
+        for prefix in ["/", "=", ">", "@", "?"] {
+            let entry = HELP_ENTRIES
+                .iter()
+                .find(|e| e.key == prefix)
+                .unwrap_or_else(|| panic!("missing help entry for {prefix}"));
+            assert!(entry.example.starts_with(prefix));
+            assert!(!entry.title.is_empty());
+        }
+        assert_eq!(HELP_ENTRIES.len(), 5);
+        assert!(HELP_SHORTCUTS
+            .iter()
+            .any(|s| s.keycap == "Esc" && s.label == "Close"));
+        assert!(HELP_SHORTCUTS
+            .iter()
+            .any(|s| s.keycap == "↵" && s.label == "Action"));
+        assert!(HELP_NOTE.contains("Keyriven engine"));
+        assert_eq!(BRAND_NAME, "Keyriven");
+        assert_eq!(BRAND_TAGLINE, "Everything within reach.");
+        // Quicklink examples are validated before they can ever be opened.
+        for ql in quicklinks() {
+            assert!(validate_url(&ql.url).is_ok());
+        }
+    }
+
+    #[test]
+    fn geometry_keeps_gutters_aligned() {
+        // Header/footer gutter (20) == row inset (8) + row padding (12).
+        assert_eq!(CONTENT_GUTTER, 20);
+        // Query text and row titles share x = 20 + 32 + 12 = 64.
+        assert_eq!(TEXT_X, 64);
+        assert_eq!(HEADER_HEIGHT, 76);
+        assert_eq!(ROW_MIN_HEIGHT + 2 * ROW_V_MARGIN, 52);
+        assert_eq!(VISIBLE_ROWS, 6);
+        assert_eq!(CARD_WIDTH, 660);
+    }
+}

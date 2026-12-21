@@ -1,0 +1,21 @@
+[package]
+name = "keyriven"
+version = "0.1.0"
+edition = "2021"
+description = "Keyriven — Everything within reach. Keyboard-first desktop launcher (GTK4)"
+license = "MIT"
+repository = "https://github.com/prakhar-1005/keyriven"
+authors = ["Prakhar Pandey <94559623+prakhar-1005@users.noreply.github.com>"]
+
+[[bin]]
+name = "keyriven"
+path = "src/main.rs"
+
+[dependencies]
+gtk4 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["rustls", "json"] }
+
+[profile.release]
+lto = "thin"

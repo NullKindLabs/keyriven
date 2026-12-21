@@ -1,0 +1,62 @@
+name: Package
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Package version without a leading v
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Build and verify packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev pkg-config python3
+
+      - name: Download pinned AppImage tooling
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/appimagetool" \
+            https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  $RUNNER_TEMP/appimagetool" \
+            | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/appimagetool"
+          curl -fsSL -o "$RUNNER_TEMP/appimage-runtime" \
+            https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+          echo "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  $RUNNER_TEMP/appimage-runtime" \
+            | sha256sum -c -
+
+      - name: Build optimized binaries and packages
+        env:
+          VERSION: ${{ inputs.version }}
+          APPIMAGETOOL: ${{ runner.temp }}/appimagetool
+          APPIMAGE_RUNTIME: ${{ runner.temp }}/appimage-runtime
+        run: ./scripts/package.sh
+
+      - name: Test extracted and installed packages
+        env:
+          KEYRIVEN_REQUIRE_INSTALL: "1"
+        run: ./scripts/test-packages.sh
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: keyriven-packages
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14

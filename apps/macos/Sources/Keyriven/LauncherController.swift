@@ -1,0 +1,733 @@
+import AppKit
+import KeyrivenBridge
+
+/// Owns the floating palette window and all native interaction. Every query is
+/// routed through the shared Rust core; this type only renders its rows,
+/// collects Spotlight candidates and performs native launch/copy actions.
+final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
+    private let core: KeyrivenCore
+    private let window: PaletteWindow
+    private let background: PaletteBackgroundView
+    let searchField = PaletteSearchField()
+    private let rowsStack = NSStackView()
+    private let rowViews: [ResultRowView]
+    private let footerHintLabel = NSTextField(labelWithString: "")
+    private let shortcutLabel = NSTextField(labelWithString: "")
+    private let fileSearch: FileSearching
+
+    /// Invoked when the built-in "Keyriven Monitor" launcher command is chosen.
+    var onOpenMonitor: (() -> Void)?
+
+    private var apps: [NativeApp] = []
+    private var results: [CoreResult] = []
+    private var selectedIndex = 0
+    private var fileGeneration = 0
+    private var fileDebounce: DispatchWorkItem?
+    private var suppressTextChanges = false
+    private var alertActive = false
+    private var localKeyMonitor: Any?
+
+    init(
+        core: KeyrivenCore,
+        apps: [NativeApp],
+        fileSearch: FileSearching = SpotlightSearch()
+    ) {
+        self.core = core
+        self.fileSearch = fileSearch
+        let catalog = LauncherController.catalogWithMonitorCommand(apps)
+        self.apps = catalog
+        let paletteWindow = PaletteWindow(
+            contentRect: NSRect(origin: .zero, size: PaletteTheme.paletteSize),
+            styleMask: [.borderless, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        paletteWindow.isOpaque = false
+        paletteWindow.backgroundColor = .clear
+        paletteWindow.hasShadow = true
+        paletteWindow.level = .floating
+        paletteWindow.collectionBehavior = [
+            .canJoinAllSpaces,
+            .fullScreenAuxiliary,
+            .transient,
+            .ignoresCycle,
+        ]
+        paletteWindow.isMovableByWindowBackground = false
+        paletteWindow.isReleasedWhenClosed = false
+        paletteWindow.title = "Keyriven"
+        self.window = paletteWindow
+        self.background = PaletteBackgroundView(frame: NSRect(origin: .zero, size: PaletteTheme.paletteSize))
+        self.rowViews = (0..<PaletteTheme.rowCount).map { _ in ResultRowView(frame: .zero) }
+        super.init()
+
+        window.delegate = self
+        buildInterface()
+        installLocalKeyMonitor()
+        try? core.setCatalog(catalog.map(\.coreApp))
+        applyRows()
+        updateFooter()
+    }
+
+    deinit {
+        if let monitor = localKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+        fileDebounce?.cancel()
+        fileSearch.cancel()
+    }
+
+    // MARK: - Construction
+
+    private func buildInterface() {
+        background.autoresizingMask = [.width, .height]
+        window.contentView = background
+
+        // Search-first 64 px header.
+        let header = NSView()
+        header.translatesAutoresizingMaskIntoConstraints = false
+        background.addSubview(header)
+
+        let magnifier = NSImageView()
+        magnifier.translatesAutoresizingMaskIntoConstraints = false
+        let symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 17, weight: .medium)
+        magnifier.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?
+            .withSymbolConfiguration(symbolConfiguration)
+        magnifier.contentTintColor = PaletteTheme.secondaryText
+        magnifier.imageScaling = .scaleProportionallyUpOrDown
+        header.addSubview(magnifier)
+
+        searchField.translatesAutoresizingMaskIntoConstraints = false
+        searchField.isBordered = false
+        searchField.drawsBackground = false
+        searchField.focusRingType = .none
+        searchField.font = PaletteTheme.font(22, weight: .regular)
+        searchField.textColor = PaletteTheme.primaryText
+        searchField.placeholderAttributedString = NSAttributedString(
+            string: "Search apps, files, and = math",
+            attributes: [
+                .font: PaletteTheme.font(22, weight: .regular),
+                .foregroundColor: PaletteTheme.placeholderText,
+            ]
+        )
+        searchField.delegate = self
+        searchField.setAccessibilityLabel("Search apps, files, and calculations")
+        searchField.setAccessibilityHelp(
+            "Type to search. Use Up and Down arrows to choose a result. Return opens or copies. Escape closes."
+        )
+        searchField.onNavigate = { [weak self] delta in self?.moveSelection(by: delta) }
+        searchField.onActivate = { [weak self] in self?.activateSelected() }
+        header.addSubview(searchField)
+
+        let headerSeparator = HairlineView(color: PaletteTheme.divider)
+        background.addSubview(headerSeparator)
+
+        rowsStack.translatesAutoresizingMaskIntoConstraints = false
+        rowsStack.orientation = .vertical
+        rowsStack.alignment = .leading
+        rowsStack.distribution = .fill
+        rowsStack.spacing = 0
+        background.addSubview(rowsStack)
+
+        for row in rowViews {
+            row.onActivate = { [weak self] result in self?.activateFromClick(result) }
+            rowsStack.addArrangedSubview(row)
+            NSLayoutConstraint.activate([
+                row.heightAnchor.constraint(equalToConstant: PaletteTheme.rowHeight),
+                row.widthAnchor.constraint(equalTo: rowsStack.widthAnchor),
+            ])
+        }
+
+        // Minimal contextual footer with a visible active shortcut.
+        let footer = NSView()
+        footer.translatesAutoresizingMaskIntoConstraints = false
+        background.addSubview(footer)
+
+        let footerSeparator = HairlineView(color: PaletteTheme.divider)
+        footer.addSubview(footerSeparator)
+
+        footerHintLabel.translatesAutoresizingMaskIntoConstraints = false
+        footerHintLabel.lineBreakMode = .byTruncatingTail
+        footerHintLabel.maximumNumberOfLines = 1
+        footerHintLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        footer.addSubview(footerHintLabel)
+
+        let badge = BadgeView()
+        footer.addSubview(badge)
+
+        shortcutLabel.translatesAutoresizingMaskIntoConstraints = false
+        shortcutLabel.font = PaletteTheme.monospacedFont(11, weight: .semibold)
+        shortcutLabel.textColor = PaletteTheme.accentText
+        shortcutLabel.alignment = .center
+        shortcutLabel.isBordered = false
+        shortcutLabel.drawsBackground = false
+        shortcutLabel.lineBreakMode = .byTruncatingTail
+        shortcutLabel.stringValue = "…"
+        badge.addSubview(shortcutLabel)
+
+        NSLayoutConstraint.activate([
+            header.topAnchor.constraint(equalTo: background.topAnchor),
+            header.leadingAnchor.constraint(equalTo: background.leadingAnchor),
+            header.trailingAnchor.constraint(equalTo: background.trailingAnchor),
+            header.heightAnchor.constraint(equalToConstant: PaletteTheme.headerHeight),
+
+            magnifier.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 22),
+            magnifier.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            magnifier.widthAnchor.constraint(equalToConstant: 20),
+            magnifier.heightAnchor.constraint(equalToConstant: 20),
+
+            searchField.leadingAnchor.constraint(equalTo: magnifier.trailingAnchor, constant: 12),
+            searchField.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -22),
+            searchField.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            searchField.heightAnchor.constraint(equalToConstant: 32),
+
+            headerSeparator.topAnchor.constraint(equalTo: header.bottomAnchor),
+            headerSeparator.leadingAnchor.constraint(equalTo: background.leadingAnchor),
+            headerSeparator.trailingAnchor.constraint(equalTo: background.trailingAnchor),
+            headerSeparator.heightAnchor.constraint(equalToConstant: 1),
+
+            rowsStack.topAnchor.constraint(equalTo: headerSeparator.bottomAnchor),
+            rowsStack.leadingAnchor.constraint(equalTo: background.leadingAnchor),
+            rowsStack.trailingAnchor.constraint(equalTo: background.trailingAnchor),
+            rowsStack.heightAnchor.constraint(
+                equalToConstant: CGFloat(PaletteTheme.rowCount) * PaletteTheme.rowHeight
+            ),
+
+            footer.topAnchor.constraint(equalTo: rowsStack.bottomAnchor),
+            footer.leadingAnchor.constraint(equalTo: background.leadingAnchor),
+            footer.trailingAnchor.constraint(equalTo: background.trailingAnchor),
+            footer.bottomAnchor.constraint(equalTo: background.bottomAnchor),
+            footer.heightAnchor.constraint(equalToConstant: PaletteTheme.footerHeight),
+
+            footerSeparator.topAnchor.constraint(equalTo: footer.topAnchor),
+            footerSeparator.leadingAnchor.constraint(equalTo: footer.leadingAnchor),
+            footerSeparator.trailingAnchor.constraint(equalTo: footer.trailingAnchor),
+            footerSeparator.heightAnchor.constraint(equalToConstant: 1),
+
+            footerHintLabel.leadingAnchor.constraint(equalTo: footer.leadingAnchor, constant: 18),
+            footerHintLabel.centerYAnchor.constraint(equalTo: footer.centerYAnchor, constant: 0.5),
+            footerHintLabel.trailingAnchor.constraint(lessThanOrEqualTo: badge.leadingAnchor, constant: -10),
+
+            badge.trailingAnchor.constraint(equalTo: footer.trailingAnchor, constant: -14),
+            badge.centerYAnchor.constraint(equalTo: footer.centerYAnchor, constant: 0.5),
+            badge.heightAnchor.constraint(equalToConstant: 23),
+
+            shortcutLabel.leadingAnchor.constraint(equalTo: badge.leadingAnchor, constant: 9),
+            shortcutLabel.trailingAnchor.constraint(equalTo: badge.trailingAnchor, constant: -9),
+            shortcutLabel.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
+        ])
+
+        window.initialFirstResponder = searchField
+    }
+
+    private func installLocalKeyMonitor() {
+        // Local monitor (never a global tap): keyboard navigation stays
+        // reliable while the field editor is first responder, independent of
+        // field-editor command selector names. IME composition is untouched.
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self = self, self.window.isVisible else { return event }
+            return self.handleLocalKeyDown(event)
+        }
+    }
+
+    /// Handle one local key event. Returns nil when consumed.
+    func handleLocalKeyDown(_ event: NSEvent) -> NSEvent? {
+        guard window.isVisible else { return event }
+        guard event.window === window
+            || NSApp.keyWindow === window
+            || event.windowNumber == window.windowNumber
+        else {
+            return event
+        }
+        if let editor = searchField.currentEditor() as? NSTextView, editor.hasMarkedText() {
+            return event
+        }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let characters = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        if flags.contains(.command), characters == "q" {
+            NSApp.terminate(nil)
+            return nil
+        }
+        if flags == .control {
+            if characters == "n" {
+                moveSelection(by: 1)
+                return nil
+            }
+            if characters == "p" {
+                moveSelection(by: -1)
+                return nil
+            }
+        }
+        switch event.keyCode {
+        case 53: // escape
+            hidePalette()
+            return nil
+        case 125: // down
+            moveSelection(by: 1)
+            return nil
+        case 126: // up
+            moveSelection(by: -1)
+            return nil
+        case 36, 76: // return / keypad enter
+            activateSelected()
+            return nil
+        case 116: // page up
+            moveSelection(by: -5)
+            return nil
+        case 121: // page down
+            moveSelection(by: 5)
+            return nil
+        default:
+            return event
+        }
+    }
+
+    // MARK: - Public lifecycle
+
+    var isVisible: Bool {
+        window.isVisible
+    }
+
+    var paletteWindow: NSWindow {
+        window
+    }
+
+    var currentResultIDs: [String] {
+        results.map(\.id)
+    }
+
+    var selectedIndexForTesting: Int {
+        selectedIndex
+    }
+
+    var selectedResultID: String? {
+        selectedResult?.id
+    }
+
+    static func catalogWithMonitorCommand(_ apps: [NativeApp]) -> [NativeApp] {
+        var catalog = apps.filter { $0.id != NativeApp.monitorCommandID }
+        catalog.append(.monitorCommand)
+        return catalog
+    }
+
+    func setApps(_ apps: [NativeApp]) {
+        self.apps = Self.catalogWithMonitorCommand(apps)
+        do {
+            try core.setCatalog(self.apps.map(\.coreApp))
+        } catch {
+            // Keep the previous catalog in the core; the next query still works.
+        }
+        if window.isVisible {
+            refreshForCurrentQuery(preservingSelection: true)
+        }
+    }
+
+    func setShortcut(_ binding: HotkeyBinding?) {
+        if let binding = binding {
+            shortcutLabel.stringValue = binding.displayName
+            shortcutLabel.textColor = PaletteTheme.accentText
+            shortcutLabel.toolTip = "Global shortcut: \(binding.displayName)"
+            shortcutLabel.setAccessibilityLabel("Global shortcut \(binding.displayName)")
+        } else {
+            shortcutLabel.stringValue = "No shortcut"
+            shortcutLabel.textColor = PaletteTheme.secondaryText
+            shortcutLabel.toolTip = "No global shortcut was available. Open Keyriven from Applications."
+            shortcutLabel.setAccessibilityLabel("No global shortcut available")
+        }
+    }
+
+    func toggle() {
+        if window.isVisible {
+            hidePalette()
+        } else {
+            showPalette()
+        }
+    }
+
+    func showPalette() {
+        if window.isVisible {
+            activateAndFocusPalette()
+            return
+        }
+        suppressTextChanges = true
+        searchField.stringValue = ""
+        suppressTextChanges = false
+        centerOnActiveScreen()
+        refreshForCurrentQuery(preservingSelection: false)
+        activateAndFocusPalette()
+    }
+
+    private func activateAndFocusPalette() {
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(searchField)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.window.isVisible else { return }
+            self.window.makeFirstResponder(self.searchField)
+        }
+    }
+
+    func hidePalette() {
+        guard window.isVisible else { return }
+        cancelFileSearch()
+        window.orderOut(nil)
+        suppressTextChanges = true
+        searchField.stringValue = ""
+        suppressTextChanges = false
+        results = []
+        selectedIndex = 0
+        applyRows()
+    }
+
+    func shutdown() {
+        cancelFileSearch()
+        if let monitor = localKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            localKeyMonitor = nil
+        }
+    }
+
+    private func centerOnActiveScreen() {
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) }
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        guard let screen = screen else { return }
+        let visible = screen.visibleFrame
+        let size = window.frame.size
+        let origin = NSPoint(
+            x: visible.midX - size.width / 2,
+            y: visible.midY - size.height / 2
+        )
+        window.setFrameOrigin(origin)
+    }
+
+    // MARK: - Queries
+
+    func controlTextDidChange(_ obj: Notification) {
+        guard !suppressTextChanges else { return }
+        refreshForCurrentQuery(preservingSelection: false)
+    }
+
+    func controlTextDidBeginEditing(_ obj: Notification) {
+        guard let editor = obj.userInfo?["NSFieldEditor"] as? NSTextView else { return }
+        editor.insertionPointColor = PaletteTheme.accent
+        editor.selectedTextAttributes = [
+            .backgroundColor: PaletteTheme.selectionTextBackground,
+            .foregroundColor: PaletteTheme.primaryText,
+        ]
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        switch NSStringFromSelector(commandSelector) {
+        case "moveUp:":
+            moveSelection(by: -1)
+            return true
+        case "moveDown:":
+            moveSelection(by: 1)
+            return true
+        case "movePageUp:", "pageUp:", "scrollPageUp:":
+            moveSelection(by: -5)
+            return true
+        case "movePageDown:", "pageDown:", "scrollPageDown:":
+            moveSelection(by: 5)
+            return true
+        case "insertNewline:":
+            activateSelected()
+            return true
+        case "cancelOperation:":
+            hidePalette()
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func refreshForCurrentQuery(preservingSelection: Bool) {
+        cancelFileSearch()
+        let query = searchField.stringValue
+        let previousSelectionID = preservingSelection ? selectedResult?.id : nil
+        do {
+            let response = try core.search(
+                query: query,
+                files: [],
+                filesReady: false,
+                useIndexedFiles: false,
+                maxResults: PaletteTheme.rowCount
+            )
+            render(response: response, preserveSelectionID: previousSelectionID)
+            scheduleFileSearch(for: response, query: query)
+        } catch {
+            renderFailure("The shared Keyriven core is unavailable.")
+        }
+    }
+
+    private func render(response: CoreSearchResponse, preserveSelectionID: String?) {
+        guard !response.isError else {
+            renderFailure(response.error ?? "Search failed.")
+            return
+        }
+        results = Array(response.results.prefix(PaletteTheme.rowCount))
+        let actionableIndices = results.indices.filter { results[$0].actionable }
+        if let previousID = preserveSelectionID,
+           let preserved = actionableIndices.first(where: { results[$0].id == previousID })
+        {
+            selectedIndex = preserved
+        } else {
+            selectedIndex = actionableIndices.first ?? 0
+        }
+        applyRows()
+        updateFooter()
+    }
+
+    private func renderFailure(_ message: String) {
+        results = [
+            CoreResult(
+                id: "hint:core-error",
+                kind: "hint",
+                title: "Keyriven core error",
+                subtitle: message,
+                action: "none",
+                value: "",
+                iconRef: "",
+                score: 0,
+                actionable: false
+            ),
+        ]
+        selectedIndex = 0
+        applyRows()
+        updateFooter()
+    }
+
+    private func applyRows() {
+        for index in 0..<rowViews.count {
+            let result: CoreResult? = index < results.count ? results[index] : nil
+            let icon = result.flatMap { IconProvider.shared.icon(for: $0) }
+            let selected = index == selectedIndex && (result?.actionable ?? false)
+            rowViews[index].configure(with: result, icon: icon, selected: selected)
+        }
+    }
+
+    // MARK: - Spotlight / native file candidates
+
+    private func cancelFileSearch() {
+        fileGeneration += 1
+        fileDebounce?.cancel()
+        fileDebounce = nil
+        fileSearch.cancel()
+    }
+
+    private func scheduleFileSearch(for response: CoreSearchResponse, query: String) {
+        guard !response.isError, let fileQuery = response.fileQuery, !fileQuery.isEmpty else {
+            return
+        }
+        let generation = fileGeneration
+        // Single-character queries are too broad for Spotlight; let the core
+        // finish immediately with no file candidates instead of spinning.
+        if fileQuery.count < 2 {
+            finishFileSearch(generation: generation, query: query, paths: [])
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self,
+                  generation == self.fileGeneration,
+                  self.window.isVisible,
+                  self.searchField.stringValue == query
+            else {
+                return
+            }
+            self.fileSearch.search(fileQuery) { [weak self] paths in
+                guard let self = self else { return }
+                if Thread.isMainThread {
+                    self.finishFileSearch(generation: generation, query: query, paths: paths)
+                } else {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.finishFileSearch(generation: generation, query: query, paths: paths)
+                    }
+                }
+            }
+        }
+        fileDebounce = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
+    }
+
+    private func finishFileSearch(generation: Int, query: String, paths: [String]) {
+        guard generation == fileGeneration,
+              window.isVisible,
+              searchField.stringValue == query
+        else {
+            return
+        }
+        let files = paths.map { path in
+            CoreFile(path: path, subtitle: fileSubtitle(for: path))
+        }
+        let previousSelectionID = selectedResult?.id
+        do {
+            let response = try core.search(
+                query: query,
+                files: files,
+                filesReady: true,
+                useIndexedFiles: false,
+                maxResults: PaletteTheme.rowCount
+            )
+            render(response: response, preserveSelectionID: previousSelectionID)
+        } catch {
+            renderFailure("The shared Keyriven core is unavailable.")
+        }
+    }
+
+    private func fileSubtitle(for path: String) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let parent = (path as NSString).deletingLastPathComponent
+        if parent.isEmpty || parent == "/" { return "File" }
+        let displayParent: String
+        if parent == home {
+            displayParent = "Home"
+        } else if parent.hasPrefix(home + "/") {
+            displayParent = String(parent.dropFirst(home.count + 1))
+        } else {
+            displayParent = parent
+        }
+        let tail = displayParent.split(separator: "/").suffix(2).joined(separator: "/")
+        return tail.isEmpty ? "File" : "File · \(tail)"
+    }
+
+    // MARK: - Selection, footer and activation
+
+    private var selectedResult: CoreResult? {
+        guard results.indices.contains(selectedIndex) else { return nil }
+        return results[selectedIndex]
+    }
+
+    private func moveSelection(by delta: Int) {
+        let actionable = results.indices.filter { results[$0].actionable }
+        guard !actionable.isEmpty else { return }
+        let currentPosition = actionable.firstIndex(of: selectedIndex) ?? 0
+        let nextPosition: Int
+        if delta == 1 {
+            nextPosition = (currentPosition + 1) % actionable.count
+        } else if delta == -1 {
+            nextPosition = (currentPosition - 1 + actionable.count) % actionable.count
+        } else {
+            nextPosition = min(max(currentPosition + delta, 0), actionable.count - 1)
+        }
+        let nextIndex = actionable[nextPosition]
+        guard nextIndex != selectedIndex else { return }
+        selectedIndex = nextIndex
+        applyRows()
+        updateFooter()
+        announceSelection()
+    }
+
+    private func updateFooter() {
+        let actionableCount = results.filter { $0.actionable }.count
+        let current = selectedResult
+        let keyAttributes: [NSAttributedString.Key: Any] = [
+            .font: PaletteTheme.monospacedFont(11.5, weight: .semibold),
+            .foregroundColor: PaletteTheme.primaryText,
+        ]
+        let textAttributes: [NSAttributedString.Key: Any] = [
+            .font: PaletteTheme.font(11.5, weight: .regular),
+            .foregroundColor: PaletteTheme.secondaryText,
+        ]
+        let hint = NSMutableAttributedString()
+        func add(_ key: String, _ label: String) {
+            if hint.length > 0 {
+                hint.append(NSAttributedString(string: "   ", attributes: textAttributes))
+            }
+            hint.append(NSAttributedString(string: key, attributes: keyAttributes))
+            hint.append(NSAttributedString(string: " " + label, attributes: textAttributes))
+        }
+        if actionableCount > 1 {
+            add("↑↓", "Navigate")
+        }
+        if let current = current, current.actionable {
+            switch current.resultAction {
+            case .launchApp:
+                add("↵", "Open app")
+            case .openFile:
+                add("↵", "Open file")
+            case .copy:
+                add("↵", "Copy result")
+            case .none:
+                break
+            }
+        }
+        add("esc", "Close")
+        footerHintLabel.attributedStringValue = hint
+    }
+
+    private func announceSelection() {
+        guard let current = selectedResult else { return }
+        let label = current.subtitle.isEmpty ? current.title : "\(current.title), \(current.subtitle)"
+        NSAccessibility.post(
+            element: searchField,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: label,
+                .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+            ]
+        )
+    }
+
+    private func activateSelected() {
+        guard let current = selectedResult, current.actionable else { return }
+        activate(result: current)
+    }
+
+    private func activateFromClick(_ result: CoreResult) {
+        guard let index = results.firstIndex(where: { $0.id == result.id }), results[index].actionable else {
+            return
+        }
+        selectedIndex = index
+        applyRows()
+        updateFooter()
+        activate(result: results[index])
+    }
+
+    private func activate(result: CoreResult) {
+        if result.id == NativeApp.monitorCommandID {
+            onOpenMonitor?()
+            hidePalette()
+            return
+        }
+        switch result.resultAction {
+        case .launchApp, .openFile:
+            if SystemIntegration.open(path: result.value) {
+                core.recordUse(for: result)
+                hidePalette()
+            } else {
+                presentOpenFailure(for: result)
+            }
+        case .copy:
+            SystemIntegration.copyToClipboard(result.value)
+            hidePalette()
+        case .none:
+            break
+        }
+    }
+
+    private func presentOpenFailure(for result: CoreResult) {
+        alertActive = true
+        defer {
+            alertActive = false
+            if window.isVisible {
+                NSApp.activate(ignoringOtherApps: true)
+                window.makeKeyAndOrderFront(nil)
+                window.makeFirstResponder(searchField)
+            }
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Could not open \(result.title)"
+        alert.informativeText = "The item may have been moved or removed."
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+
+    // MARK: - NSWindowDelegate
+
+    func windowDidResignKey(_ notification: Notification) {
+        guard !alertActive, window.isVisible else { return }
+        hidePalette()
+    }
+}

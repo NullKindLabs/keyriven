@@ -1,0 +1,169 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    name: Resolve version and prerelease
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      publish: ${{ steps.meta.outputs.publish }}
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            version="${REF_NAME#v}"
+          else
+            version="0.1.0-dev"
+          fi
+          case "$version" in
+            [0-9]*) ;;
+            *)
+              echo "error: release tag must look like v<version> (got '$REF_NAME')" >&2
+              exit 1
+              ;;
+          esac
+          case "$version" in
+            *[!0-9A-Za-z.+~-]*)
+              echo "error: unsupported characters in version '$version'" >&2
+              exit 1
+              ;;
+          esac
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            publish=true
+          else
+            publish=false
+          fi
+          case "$version" in
+            *-*) prerelease=true ;;
+            *) prerelease=false ;;
+          esac
+          {
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+
+  packages:
+    name: Build and verify packages
+    needs: meta
+    uses: ./.github/workflows/package.yml
+    with:
+      version: ${{ needs.meta.outputs.version }}
+
+  macos:
+    name: Build and verify macOS app (zip + dmg)
+    needs: meta
+    runs-on: macos-15
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust (universal macOS targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Show runner architecture, Swift and Xcode versions
+        run: |
+          uname -m
+          xcodebuild -version
+          swift --version
+
+      - name: Build universal app, run Swift bridge tests, package zip and DMG
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          CARGO_BUILD_JOBS: "1"
+        run: ./scripts/macos-build.sh
+
+      - name: Smoke test extracted packaged app from zip
+        run: ./scripts/macos-smoke.sh
+
+      - name: Verify read-only DMG mount, app identity, signature and packaged smoke
+        run: ./scripts/macos-dmg-smoke.sh
+
+      - name: Upload unsigned macOS zip and DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: keyriven-macos
+          path: |
+            dist/ports/macos/Keyriven-*-macos-universal-unsigned.zip
+            dist/ports/macos/Keyriven-*-macos-universal-unsigned.zip.sha256
+            dist/ports/macos/Keyriven-*-macos-universal-unsigned.dmg
+            dist/ports/macos/Keyriven-*-macos-universal-unsigned.dmg.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    needs: [meta, packages, macos]
+    if: needs.meta.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download built packages
+        uses: actions/download-artifact@v4
+        with:
+          name: keyriven-packages
+          path: dist
+
+      - name: Download built macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: keyriven-macos
+          path: dist
+
+      - name: Verify checksums and prepare assets
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS
+          for sidecar in *.sha256; do
+            [ -f "$sidecar" ] || continue
+            sha256sum -c "$sidecar"
+          done
+          chmod +x ./*.AppImage
+          ls -l
+
+      - name: Create GitHub Release (never overwrite an existing release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "error: release $TAG already exists; refusing to overwrite release assets" >&2
+            exit 1
+          fi
+          args=()
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$TAG" dist/* \
+            --title "Keyriven $TAG" \
+            --generate-notes \
+            "${args[@]}"

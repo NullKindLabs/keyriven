@@ -1,0 +1,2391 @@
+//! GTK4 window: single-instance toggle launcher.
+//!
+//! `GtkApplication` makes the app single-instance, so launching `keyriven`
+//! again (e.g. from the configured global toggle shortcut) forwards an
+//! `activate` to the running instance, which toggles the window.
+//!
+//! The palette is built from plain GTK4 widgets (no libadwaita dependency)
+//! and styled with a `CssProvider`. Design tokens and the stylesheet live in
+//! `theme.rs`; row/footer/help copy lives in `present.rs`. This module wires
+//! widgets, keyboard handling, engine/AI polling and existing dialogs.
+
+use crate::ai::{self, AiConfig, AiTracker};
+use crate::autostart::{resolve_from_env, AutostartOutcome, Executable};
+use crate::catalog::{launch_app, load_apps, AppEntry};
+use crate::engine::{Action, EngineClient, EngineEvent, EngineItem, PendingKind};
+use crate::first_run::{
+    apply_autostart_choice, apply_shortcut_choice, current_shortcut_status, mark_welcome_done,
+    preferred_availability, reconcile_after_launch, run_first_launch, stored_shortcut_label,
+    welcome_outcome, SessionContext,
+};
+use crate::present::{
+    self, footer_hint, row_copy, RowContext, RowCopy, RowIcon, RowKind, CARD_WIDTH, CONTENT_GUTTER,
+    FOOTER_HEIGHT, HEADER_HEIGHT, ICON_BOX, VISIBLE_ROWS,
+};
+use crate::search::{ai_question, engine_query};
+use crate::settings::{load_usage, save_usage, Accent, ColorScheme, Settings, UsageMap};
+use crate::shortcut::{Chord, ConflictState, ProcessGSettings, SetupOutcome};
+use crate::theme::{self, PaletteMode};
+use gtk4::gdk;
+use gtk4::gio;
+use gtk4::glib;
+use gtk4::prelude::*;
+use std::cell::{Cell, RefCell};
+use std::process::ExitCode;
+use std::rc::Rc;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+const APP_ID: &str = "io.github.prakhar-1005.keyriven";
+/// Transparent margin inside the window used for the card's soft shadow.
+const SHADOW_MARGIN: i32 = 16;
+const WINDOW_WIDTH: i32 = CARD_WIDTH + 2 * SHADOW_MARGIN;
+
+struct Launcher {
+    window: gtk4::ApplicationWindow,
+    card: gtk4::Box,
+    entry: gtk4::Entry,
+    search_icon: gtk4::Image,
+    list: gtk4::ListBox,
+    scroller: gtk4::ScrolledWindow,
+    detail: gtk4::Box,
+    detail_text: gtk4::TextView,
+    status: gtk4::Label,
+    help_btn: gtk4::Button,
+    help_popover: gtk4::Popover,
+    footer_action: gtk4::Label,
+    footer_keycap: gtk4::Label,
+    css: gtk4::CssProvider,
+    icon_theme: gtk4::IconTheme,
+
+    apps: Vec<AppEntry>,
+    settings: Settings,
+    usage: UsageMap,
+    system_dark: bool,
+
+    rows: Vec<RowKind>,
+    engine: Rc<EngineClient>,
+    engine_items: Vec<EngineItem>,
+    // Engine request id + start time + kind (the deadline depends on the
+    // kind: a confirmed `run` legitimately takes far longer than a `search`).
+    pending: Option<(u64, Instant, PendingKind)>,
+    engine_notice: Option<String>,
+    debounce: Option<glib::SourceId>,
+    ai_tx: Sender<(u64, Result<String, String>)>,
+    ai_rx: Receiver<(u64, Result<String, String>)>,
+    ai_tracker: AiTracker,
+    open_dialogs: usize,
+    help_open: bool,
+    session: SessionContext,
+    executable: Executable,
+}
+
+pub fn run() -> ExitCode {
+    let mut raw_args = std::env::args();
+    let program = raw_args.next().unwrap_or_else(|| "keyriven".to_string());
+    let args: Vec<String> = raw_args.collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "Usage: keyriven [--autostart|--hidden]\n\n\
+Keyriven keyboard-first launcher. On the first normal Ubuntu GNOME launch it\n\
+configures a free global toggle shortcut and login autostart. Use Settings\n\
+(Ctrl+,) to change the shortcut or opt out of starting on login.\n\n\
+--autostart, --hidden  Start hidden for the login autostart entry (no setup)\n\
+Environment: KEYRIVEN_SKIP_FIRST_RUN_SETUP=1 disables automatic setup.\n\
+Only Ubuntu GNOME is supported for global shortcut setup."
+        );
+        return ExitCode::SUCCESS;
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("keyriven {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    let hidden_launch = args.iter().any(|a| a == "--autostart" || a == "--hidden");
+    let app = gtk4::Application::new(Some(APP_ID), gio::ApplicationFlags::empty());
+    let state: Rc<RefCell<Option<Rc<RefCell<Launcher>>>>> = Rc::new(RefCell::new(None));
+    let hold_guard: Rc<RefCell<Option<gio::ApplicationHoldGuard>>> = Rc::new(RefCell::new(None));
+    let app_ref = app.clone();
+    app.connect_activate(move |_| {
+        let existing = state.borrow().clone();
+        match existing {
+            None => {
+                let launcher = build_launcher(&app_ref, hidden_launch);
+                *state.borrow_mut() = Some(launcher.clone());
+                if hidden_launch {
+                    // `--autostart` keeps the single instance alive hidden so
+                    // the global shortcut activates instantly at login.
+                    *hold_guard.borrow_mut() = Some(app_ref.hold());
+                } else {
+                    show_launcher(&launcher);
+                    maybe_show_first_run(&launcher);
+                }
+            }
+            Some(launcher) => {
+                // Any later activation (for example the global shortcut
+                // launching `keyriven` while the hidden --autostart instance
+                // is running) toggles the window open/closed.
+                let visible = launcher.borrow().window.is_visible();
+                if visible {
+                    hide_launcher(&launcher);
+                } else {
+                    show_launcher(&launcher);
+                }
+            }
+        }
+    });
+    app.run_with_args(&[program]).into()
+}
+
+fn build_launcher(app: &gtk4::Application, hidden_launch: bool) -> Rc<RefCell<Launcher>> {
+    let (settings, _warnings) = Settings::load();
+    let window = gtk4::ApplicationWindow::new(app);
+    window.set_title(Some("Keyriven"));
+    window.set_decorated(false);
+    window.set_resizable(false);
+    window.set_default_size(WINDOW_WIDTH, -1);
+    window.add_css_class("keyriven-window");
+
+    let display = gtk4::prelude::RootExt::display(&window);
+    let icon_theme = gtk4::IconTheme::for_display(&display);
+    let gtk_settings = gtk4::Settings::for_display(&display);
+    let system_dark = detect_system_dark(&gtk_settings);
+
+    // --- search row: [search icon | query | help | settings] 64px ----------
+    let search_icon = match resolve_symbolic(
+        &icon_theme,
+        &["system-search-symbolic", "edit-find-symbolic"],
+    ) {
+        Some(name) => {
+            let img = gtk4::Image::from_icon_name(&name);
+            img.set_pixel_size(18);
+            img
+        }
+        None => gtk4::Image::new(),
+    };
+    search_icon.add_css_class("keyriven-search-icon");
+    search_icon.set_accessible_role(gtk4::AccessibleRole::Presentation);
+    search_icon.set_halign(gtk4::Align::Center);
+    search_icon.set_valign(gtk4::Align::Center);
+    search_icon.set_can_target(false);
+    // 32px icon column aligned with the result icons; the overlay keeps the
+    // glyph centered without marking the column as horizontally expanding.
+    let search_icon_box = gtk4::Overlay::new();
+    search_icon_box.set_size_request(ICON_BOX, ICON_BOX);
+    search_icon_box.set_halign(gtk4::Align::Start);
+    search_icon_box.set_valign(gtk4::Align::Center);
+    let search_icon_base = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    search_icon_base.set_size_request(ICON_BOX, ICON_BOX);
+    search_icon_base.set_can_target(false);
+    search_icon_box.set_child(Some(&search_icon_base));
+    search_icon_box.add_overlay(&search_icon);
+
+    let entry = gtk4::Entry::new();
+    entry.set_placeholder_text(Some("Search apps and commands…"));
+    entry.add_css_class("keyriven-entry");
+    entry.set_hexpand(true);
+    entry.set_valign(gtk4::Align::Center);
+    entry.set_width_chars(8);
+    gtk4::prelude::EditableExt::set_alignment(&entry, 0.0);
+    entry.update_property(&[gtk4::accessible::Property::Label(
+        "Search apps and commands",
+    )]);
+
+    let help_btn = ghost_button(
+        "Help",
+        &["help-about-symbolic", "help-browser-symbolic"],
+        &icon_theme,
+        "Search prefixes & shortcuts (F1)",
+        "Help: search prefixes and keyboard shortcuts",
+    );
+    let settings_btn = ghost_button(
+        "Settings",
+        &[
+            "emblem-system-symbolic",
+            "preferences-system-symbolic",
+            "settings-symbolic",
+        ],
+        &icon_theme,
+        "Open settings (Ctrl+,)",
+        "Settings",
+    );
+    entry.set_margin_start(12);
+    help_btn.set_margin_start(8);
+    settings_btn.set_margin_start(4);
+
+    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    header.add_css_class("keyriven-header");
+    header.set_size_request(-1, HEADER_HEIGHT);
+    header.append(&search_icon_box);
+    header.append(&entry);
+    header.append(&help_btn);
+    header.append(&settings_btn);
+
+    // --- results: list inside a bounded, overlay-scrolled viewport --------
+    let list = gtk4::ListBox::new();
+    list.set_selection_mode(gtk4::SelectionMode::Single);
+    list.set_activate_on_single_click(true);
+    list.set_can_focus(false);
+    list.add_css_class("keyriven-list");
+    list.update_property(&[gtk4::accessible::Property::Label("Results")]);
+
+    let scroller = gtk4::ScrolledWindow::new();
+    scroller.add_css_class("keyriven-scroller");
+    scroller.set_child(Some(&list));
+    scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    scroller.set_overlay_scrolling(true);
+    scroller.set_propagate_natural_height(true);
+    scroller.set_hexpand(true);
+
+    // --- detail area for `display` results and AI answers (selectable) ----
+    let detail = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    detail.add_css_class("keyriven-detail");
+    detail.set_visible(false);
+    let detail_title = gtk4::Label::new(Some("Result"));
+    detail_title.add_css_class("keyriven-detail-title");
+    detail_title.set_halign(gtk4::Align::Start);
+    let detail_text = gtk4::TextView::new();
+    detail_text.add_css_class("keyriven-detail-text");
+    detail_text.set_editable(false);
+    detail_text.set_cursor_visible(false);
+    detail_text.set_wrap_mode(gtk4::WrapMode::WordChar);
+    detail_text.set_hexpand(true);
+    let detail_scroll = gtk4::ScrolledWindow::new();
+    detail_scroll.set_child(Some(&detail_text));
+    detail_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    detail_scroll.set_overlay_scrolling(true);
+    detail_scroll.set_propagate_natural_height(true);
+    detail_scroll.set_max_content_height(160);
+    detail.append(&detail_title);
+    detail.append(&detail_scroll);
+
+    // --- transient status line (hidden at rest) ---------------------------
+    let status = gtk4::Label::new(None);
+    status.add_css_class("keyriven-status");
+    status.set_xalign(0.0);
+    status.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    status.set_margin_start(CONTENT_GUTTER);
+    status.set_margin_end(CONTENT_GUTTER);
+    status.set_margin_bottom(6);
+    status.set_visible(false);
+
+    // --- footer: [small Keyriven name | context action + real keycap] 42px --
+    let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    footer.add_css_class("keyriven-footer");
+    footer.set_size_request(-1, FOOTER_HEIGHT);
+    let footer_name = gtk4::Label::new(Some(present::BRAND_NAME));
+    footer_name.add_css_class("keyriven-footer-name");
+    footer_name.set_halign(gtk4::Align::Start);
+    footer_name.set_valign(gtk4::Align::Center);
+    let footer_tagline = gtk4::Label::new(Some(present::BRAND_TAGLINE));
+    footer_tagline.add_css_class("keyriven-footer-tagline");
+    footer_tagline.set_halign(gtk4::Align::Start);
+    footer_tagline.set_valign(gtk4::Align::Center);
+    let footer_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    footer_spacer.set_hexpand(true);
+    let footer_action = gtk4::Label::new(Some("Open"));
+    footer_action.add_css_class("keyriven-footer-action");
+    footer_action.set_valign(gtk4::Align::Center);
+    let footer_keycap = gtk4::Label::new(Some("↵"));
+    footer_keycap.add_css_class("keyriven-keycap");
+    footer_keycap.set_valign(gtk4::Align::Center);
+    footer.append(&footer_name);
+    footer.append(&footer_tagline);
+    footer.append(&footer_spacer);
+    footer.append(&footer_action);
+    footer.append(&footer_keycap);
+
+    // --- one continuous rounded card --------------------------------------
+    let card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    card.add_css_class("keyriven-card");
+    card.set_size_request(CARD_WIDTH, -1);
+    card.set_margin_top(SHADOW_MARGIN);
+    card.set_margin_bottom(SHADOW_MARGIN);
+    card.set_margin_start(SHADOW_MARGIN);
+    card.set_margin_end(SHADOW_MARGIN);
+    card.append(&header);
+    card.append(&scroller);
+    card.append(&detail);
+    card.append(&status);
+    card.append(&footer);
+    window.set_child(Some(&card));
+
+    // --- discoverable help popover for prefixes & real shortcuts ----------
+    let help_popover = build_help_popover(&help_btn);
+
+    let (ai_tx, ai_rx) = channel::<(u64, Result<String, String>)>();
+    let launcher = Rc::new(RefCell::new(Launcher {
+        window: window.clone(),
+        card: card.clone(),
+        entry: entry.clone(),
+        search_icon: search_icon.clone(),
+        list: list.clone(),
+        scroller: scroller.clone(),
+        detail,
+        detail_text,
+        status,
+        help_btn: help_btn.clone(),
+        help_popover: help_popover.clone(),
+        footer_action: footer_action.clone(),
+        footer_keycap: footer_keycap.clone(),
+        css: gtk4::CssProvider::new(),
+        icon_theme,
+        apps: load_apps(),
+        settings,
+        usage: load_usage(),
+        system_dark,
+        rows: Vec::new(),
+        engine: Rc::new(EngineClient::new()),
+        engine_items: Vec::new(),
+        pending: None,
+        engine_notice: None,
+        debounce: None,
+        ai_tx,
+        ai_rx,
+        ai_tracker: AiTracker::new(),
+        open_dialogs: 0,
+        help_open: false,
+        session: SessionContext::detect(hidden_launch),
+        executable: resolve_from_env(),
+    }));
+
+    apply_appearance(&launcher.borrow());
+
+    // --- wiring ----------------------------------------------------------
+    {
+        let st = launcher.clone();
+        entry.connect_changed(move |e| on_query_changed(&st, &e.text()));
+    }
+    {
+        let st = launcher.clone();
+        entry.connect_activate(move |_| on_enter(&st));
+    }
+    {
+        // Visible keyboard focus: the search glyph turns lavender while the
+        // query entry owns focus; quiet header buttons get a lavender ring.
+        let focus = gtk4::EventControllerFocus::new();
+        let st = launcher.clone();
+        focus.connect_enter(move |_| {
+            st.borrow().search_icon.add_css_class("is-active");
+        });
+        let st = launcher.clone();
+        focus.connect_leave(move |_| {
+            st.borrow().search_icon.remove_css_class("is-active");
+        });
+        entry.add_controller(focus);
+    }
+    {
+        // Capture navigation keys at the window level so arrows/Esc/F1 keep
+        // working even when Tab has moved focus onto Help or Settings.
+        let keys = gtk4::EventControllerKey::new();
+        keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let st = launcher.clone();
+        keys.connect_key_pressed(move |_, key, _, modifiers| on_key(&st, key, modifiers).into());
+        window.add_controller(keys);
+    }
+    {
+        let st = launcher.clone();
+        help_btn.connect_clicked(move |_| toggle_help(&st));
+    }
+    {
+        let st = launcher.clone();
+        settings_btn.connect_clicked(move |_| {
+            close_help(&st);
+            open_settings(&st);
+        });
+    }
+    {
+        let st = launcher.clone();
+        list.connect_row_activated(move |_, row| {
+            let idx = row.index() as usize;
+            activate_row(&st, idx);
+        });
+    }
+    {
+        let st = launcher.clone();
+        list.connect_row_selected(move |list, row| on_row_selected(&st, list, row));
+    }
+    {
+        let st = launcher.clone();
+        help_popover.connect_closed(move |_| on_help_closed(&st));
+    }
+    {
+        // The popover owns the keyboard grab while open, so it must keep the
+        // palette keyboard-first: F1/Esc/Enter dismiss it, arrows keep moving
+        // the selection, and typing continues seamlessly in the query entry.
+        let keys = gtk4::EventControllerKey::new();
+        keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let st = launcher.clone();
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            on_help_key(&st, key, modifiers).into()
+        });
+        help_popover.add_controller(keys);
+    }
+    {
+        // Hide when focus is lost (and no dialog/popover is open). No borrow
+        // is held across set_text/hide: both synchronously fire callbacks
+        // that re-enter this state.
+        let st = launcher.clone();
+        window.connect_is_active_notify(move |w| {
+            if !w.is_active() && w.is_visible() {
+                let (entry, open_dialogs, help_open) = {
+                    let l = st.borrow();
+                    (l.entry.clone(), l.open_dialogs, l.help_open)
+                };
+                if open_dialogs == 0 && !help_open {
+                    close_help(&st);
+                    entry.set_text("");
+                    st.borrow().window.hide();
+                }
+            }
+        });
+    }
+    {
+        // Follow external light/dark theme changes while in System mode.
+        let weak = Rc::downgrade(&launcher);
+        gtk_settings.connect_gtk_theme_name_notify(move |s| {
+            let Some(st) = weak.upgrade() else { return };
+            let dark = detect_system_dark(s);
+            let mut l = st.borrow_mut();
+            if l.system_dark != dark {
+                l.system_dark = dark;
+                if l.settings.color_scheme == ColorScheme::System {
+                    apply_appearance(&l);
+                }
+            }
+        });
+    }
+    {
+        // Re-evaluate translucency if the display gains/loses a compositor.
+        let weak = Rc::downgrade(&launcher);
+        display.connect_composited_notify(move |_| {
+            if let Some(st) = weak.upgrade() {
+                apply_appearance(&st.borrow());
+            }
+        });
+    }
+    {
+        // Poll engine + AI channels so the UI never blocks on either.
+        let st = launcher.clone();
+        glib::timeout_add_local(Duration::from_millis(50), move || {
+            poll_channels(&st);
+            glib::ControlFlow::Continue
+        });
+    }
+    launcher
+}
+
+// --- first launch / shortcut / autostart UI --------------------------------
+
+fn shortcut_status_from_outcome(outcome: &SetupOutcome) -> String {
+    match outcome {
+        SetupOutcome::Configured { label, warning, .. } => match warning {
+            Some(w) => format!("{label} (verified; {w})"),
+            None => format!("{label} (verified)"),
+        },
+        SetupOutcome::Disabled => "Disabled".to_string(),
+        SetupOutcome::NotConfigured => "Not set".to_string(),
+        other => other.message(),
+    }
+}
+
+fn welcome_shortcut_text(outcome: &SetupOutcome, settings: &Settings) -> String {
+    match outcome {
+        SetupOutcome::Configured {
+            binding,
+            label,
+            warning,
+            ..
+        } => {
+            let mut text = format!(
+                "Toggle shortcut: {label}  ({binding}) — verified in GNOME settings."
+            );
+            if let Some(w) = warning {
+                text.push_str(&format!("\nNote: {w}"));
+            }
+            text
+        }
+        SetupOutcome::Disabled => "Toggle shortcut: Disabled".to_string(),
+        SetupOutcome::NotConfigured => format!(
+            "Toggle shortcut: not set ({}). Use Change shortcut to choose one.",
+            stored_shortcut_label(settings)
+        ),
+        SetupOutcome::AllTaken { conflicts } => {
+            let list = conflicts
+                .iter()
+                .map(|c| format!("• {} — {}", c.label, c.source))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "No preferred shortcut was free:\n{list}\n\nUse Change shortcut to choose one manually."
+            )
+        }
+        SetupOutcome::Unknown { message } => format!(
+            "Automatic setup paused: {message}\nNo shortcut was changed. Use Change shortcut to pick and verify one manually."
+        ),
+        SetupOutcome::Denied { message } => format!(
+            "{message}\nNo shortcut was changed. Check desktop permissions and try Change shortcut."
+        ),
+        SetupOutcome::Unsupported { message } => format!(
+            "{message}\nYou can still configure a shortcut manually in your desktop's keyboard settings."
+        ),
+        SetupOutcome::Failed { message } => {
+            format!("{message}\nUse Change shortcut to try again.")
+        }
+        SetupOutcome::Conflict { .. } => outcome.message(),
+    }
+}
+
+fn apply_autostart_from_ui(st: &Rc<RefCell<Launcher>>, enabled: bool) -> AutostartOutcome {
+    let (session, executable) = {
+        let l = st.borrow();
+        (l.session.clone(), l.executable.clone())
+    };
+    let settings_path = crate::settings::settings_path();
+    let mut settings = {
+        let l = st.borrow();
+        l.settings.clone()
+    };
+    let outcome = apply_autostart_choice(
+        &mut settings,
+        &settings_path,
+        &session,
+        &executable,
+        enabled,
+    );
+    if matches!(
+        outcome,
+        AutostartOutcome::Enabled { .. }
+            | AutostartOutcome::Disabled { .. }
+            | AutostartOutcome::AlreadyDisabled
+    ) {
+        st.borrow_mut().settings.autostart_enabled = settings.autostart_enabled;
+    }
+    outcome
+}
+
+fn apply_shortcut_from_ui(st: &Rc<RefCell<Launcher>>, chord: Option<&Chord>) -> SetupOutcome {
+    let (session, executable) = {
+        let l = st.borrow();
+        (l.session.clone(), l.executable.clone())
+    };
+    let runner = ProcessGSettings::new();
+    let settings_path = crate::settings::settings_path();
+    let mut settings = {
+        let l = st.borrow();
+        l.settings.clone()
+    };
+    let outcome = apply_shortcut_choice(
+        &mut settings,
+        &settings_path,
+        &session,
+        &runner,
+        &executable,
+        chord,
+    );
+    if matches!(
+        outcome,
+        SetupOutcome::Configured { .. } | SetupOutcome::Disabled
+    ) {
+        {
+            let mut l = st.borrow_mut();
+            l.settings = settings;
+        }
+        refresh(st);
+    }
+    outcome
+}
+
+fn mark_welcome_done_ui(st: &Rc<RefCell<Launcher>>) {
+    let settings_path = crate::settings::settings_path();
+    let mut settings = {
+        let l = st.borrow();
+        l.settings.clone()
+    };
+    if settings.welcome_done {
+        return;
+    }
+    let _ = mark_welcome_done(&mut settings, &settings_path);
+    st.borrow_mut().settings.welcome_done = true;
+}
+
+fn maybe_show_first_run(st: &Rc<RefCell<Launcher>>) {
+    let (session, executable) = {
+        let l = st.borrow();
+        (l.session.clone(), l.executable.clone())
+    };
+    if !session.interactive {
+        return;
+    }
+    let runner = ProcessGSettings::new();
+    let settings_path = crate::settings::settings_path();
+    let mut settings = {
+        let l = st.borrow();
+        l.settings.clone()
+    };
+    let report = run_first_launch(
+        &mut settings,
+        &settings_path,
+        &session,
+        &runner,
+        &executable,
+    );
+    let mut note = None;
+    let outcome = if report.skipped {
+        // Already completed on an earlier launch: keep the stored command
+        // path current (e.g. moved AppImage) without re-adding a shortcut
+        // removed outside Keyriven.
+        let _ = reconcile_after_launch(&settings, &session, &runner, &executable);
+        if settings.welcome_done {
+            return;
+        }
+        welcome_outcome(&settings, &session, &runner, &executable)
+    } else {
+        let mut notes: Vec<String> = Vec::new();
+        if let Some(err) = report.save_error {
+            notes.push(format!("Settings could not be saved: {err}"));
+        }
+        if let Some(AutostartOutcome::Failed { message }) = &report.autostart {
+            notes.push(format!("Start on login was not enabled: {message}"));
+        }
+        if !notes.is_empty() {
+            note = Some(notes.join("\n"));
+        }
+        report.shortcut
+    };
+    {
+        let mut l = st.borrow_mut();
+        l.settings = settings;
+    }
+    refresh(st);
+    show_welcome_dialog(st, outcome, note);
+}
+
+fn show_welcome_dialog(st: &Rc<RefCell<Launcher>>, outcome: SetupOutcome, note: Option<String>) {
+    let (window, settings) = {
+        let mut l = st.borrow_mut();
+        l.open_dialogs += 1;
+        (l.window.clone(), l.settings.clone())
+    };
+    let dialog = gtk4::Dialog::new();
+    dialog.set_transient_for(Some(&window));
+    dialog.set_modal(true);
+    dialog.set_title(Some("Welcome to Keyriven"));
+    dialog.set_default_size(600, -1);
+    let content = dialog.content_area();
+    content.set_margin_start(20);
+    content.set_margin_end(20);
+    content.set_margin_top(16);
+    content.set_margin_bottom(16);
+    content.set_spacing(10);
+
+    let title = gtk4::Label::new(Some("Welcome to Keyriven"));
+    title.add_css_class("title-1");
+    title.set_xalign(0.0);
+    let intro = gtk4::Label::new(Some(
+        "Keyriven is ready. Toggle it anywhere with your global shortcut, or open Settings with Ctrl+,",
+    ));
+    intro.set_wrap(true);
+    intro.set_xalign(0.0);
+
+    let shortcut_status = gtk4::Label::new(Some(&welcome_shortcut_text(&outcome, &settings)));
+    shortcut_status.set_wrap(true);
+    shortcut_status.set_xalign(0.0);
+    shortcut_status.set_selectable(true);
+
+    let chooser_btn = gtk4::Button::with_label(match outcome {
+        SetupOutcome::Configured { .. } | SetupOutcome::Disabled => "Change shortcut",
+        _ => "Choose shortcut…",
+    });
+    let chooser_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    chooser_row.append(&chooser_btn);
+    chooser_row.set_visible(!matches!(outcome, SetupOutcome::Unsupported { .. }));
+
+    let autostart_check =
+        gtk4::CheckButton::with_label("Start Keyriven with my desktop session (login)");
+    autostart_check.set_active(settings.autostart_enabled);
+    let autostart_hint = gtk4::Label::new(Some(
+        "Starts hidden at login so the toggle shortcut responds immediately. You can turn this off anytime.",
+    ));
+    autostart_hint.set_wrap(true);
+    autostart_hint.set_xalign(0.0);
+    autostart_hint.add_css_class("dim-label");
+
+    let note_label = gtk4::Label::new(note.as_deref());
+    note_label.set_wrap(true);
+    note_label.set_xalign(0.0);
+    note_label.add_css_class("error");
+    note_label.set_visible(note.is_some());
+
+    let warning = gtk4::Label::new(None);
+    warning.set_wrap(true);
+    warning.set_xalign(0.0);
+    warning.add_css_class("error");
+    warning.set_visible(false);
+
+    content.append(&title);
+    content.append(&intro);
+    content.append(&shortcut_status);
+    content.append(&chooser_row);
+    content.append(&autostart_check);
+    content.append(&autostart_hint);
+    content.append(&note_label);
+    content.append(&warning);
+    dialog.add_button("Done", gtk4::ResponseType::Ok);
+
+    {
+        let st_btn = st.clone();
+        let status_label = shortcut_status.clone();
+        let btn_clone = chooser_btn.clone();
+        chooser_btn.connect_clicked(move |_| {
+            let st_cb = st_btn.clone();
+            let status_cb = status_label.clone();
+            let btn_cb = btn_clone.clone();
+            let cb: ShortcutChanged = Rc::new(move |new_outcome| {
+                let settings = {
+                    let l = st_cb.borrow();
+                    l.settings.clone()
+                };
+                status_cb.set_text(&welcome_shortcut_text(new_outcome, &settings));
+                btn_cb.set_label("Change shortcut");
+            });
+            open_shortcut_chooser(&st_btn, Some(cb));
+        });
+    }
+    {
+        let st_a = st.clone();
+        let warning_a = warning.clone();
+        let check_a = autostart_check.clone();
+        let guard = Rc::new(Cell::new(false));
+        autostart_check.connect_toggled(move |btn| {
+            if guard.get() {
+                return;
+            }
+            let enabled = btn.is_active();
+            let result = apply_autostart_from_ui(&st_a, enabled);
+            match result {
+                AutostartOutcome::Enabled { .. }
+                | AutostartOutcome::Disabled { .. }
+                | AutostartOutcome::AlreadyDisabled => {
+                    warning_a.set_visible(false);
+                }
+                AutostartOutcome::Failed { message } => {
+                    warning_a.set_text(&format!("Start on login was not changed: {message}"));
+                    warning_a.set_visible(true);
+                    guard.set(true);
+                    check_a.set_active(!enabled);
+                    guard.set(false);
+                }
+            }
+        });
+    }
+
+    let st_done = st.clone();
+    dialog.connect_response(move |d, _| {
+        mark_welcome_done_ui(&st_done);
+        d.close();
+    });
+    let st_destroy = st.clone();
+    dialog.connect_destroy(move |_| {
+        mark_welcome_done_ui(&st_destroy);
+        let mut l = st_destroy.borrow_mut();
+        l.open_dialogs = l.open_dialogs.saturating_sub(1);
+    });
+    dialog.present();
+}
+
+type ShortcutChanged = Rc<dyn Fn(&SetupOutcome)>;
+
+fn open_shortcut_chooser(st: &Rc<RefCell<Launcher>>, on_changed: Option<ShortcutChanged>) {
+    let (window, session, executable, settings) = {
+        let mut l = st.borrow_mut();
+        l.open_dialogs += 1;
+        (
+            l.window.clone(),
+            l.session.clone(),
+            l.executable.clone(),
+            l.settings.clone(),
+        )
+    };
+    let runner = ProcessGSettings::new();
+    let availability = preferred_availability(&session, &runner, &executable);
+    let choices = crate::shortcut::preferred_choices();
+    let current_chord = if settings.shortcut_enabled {
+        Chord::parse(&settings.shortcut_binding)
+    } else {
+        None
+    };
+
+    let dialog = gtk4::Dialog::new();
+    dialog.set_transient_for(Some(&window));
+    dialog.set_modal(true);
+    dialog.set_title(Some("Change Shortcut"));
+    dialog.set_default_size(520, -1);
+    let content = dialog.content_area();
+    content.set_margin_start(18);
+    content.set_margin_end(18);
+    content.set_margin_top(14);
+    content.set_margin_bottom(14);
+    content.set_spacing(10);
+
+    let info = gtk4::Label::new(Some(
+        "Choose a toggle shortcut. Occupied built-in, custom and input-method shortcuts are never overwritten.",
+    ));
+    info.set_wrap(true);
+    info.set_xalign(0.0);
+    content.append(&info);
+
+    let states = match &availability {
+        Ok(items) => Some(
+            items
+                .iter()
+                .map(|(_, state)| state.clone())
+                .collect::<Vec<_>>(),
+        ),
+        Err(_) => None,
+    };
+    if let Err(message) = &availability {
+        let unavailable = gtk4::Label::new(Some(message));
+        unavailable.set_wrap(true);
+        unavailable.set_xalign(0.0);
+        unavailable.add_css_class("error");
+        content.append(&unavailable);
+    }
+
+    let radios_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    let mut preset_radios: Vec<gtk4::CheckButton> = Vec::new();
+    for (idx, choice) in choices.iter().enumerate() {
+        let text = match states.as_ref().and_then(|s| s.get(idx)) {
+            Some(ConflictState::Free) => format!("{} — available", choice.label),
+            Some(ConflictState::Taken(source)) => {
+                format!("{} — in use by {source}", choice.label)
+            }
+            Some(ConflictState::Unknown(message)) => {
+                format!("{} — availability unknown ({message})", choice.label)
+            }
+            None => choice.label.clone(),
+        };
+        let radio = gtk4::CheckButton::with_label(&text);
+        if let Some(first) = preset_radios.first() {
+            radio.set_group(Some(first));
+        }
+        preset_radios.push(radio);
+    }
+    for radio in &preset_radios {
+        radios_box.append(radio);
+    }
+    let custom_radio = gtk4::CheckButton::with_label("Custom shortcut:");
+    if let Some(first) = preset_radios.first() {
+        custom_radio.set_group(Some(first));
+    }
+    let custom_entry = gtk4::Entry::new();
+    custom_entry.set_placeholder_text(Some("<Super>k or Ctrl+Alt+Space"));
+    custom_entry.set_hexpand(true);
+    let custom_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    custom_row.append(&custom_radio);
+    custom_row.append(&custom_entry);
+    radios_box.append(&custom_row);
+    content.append(&radios_box);
+
+    let warning = gtk4::Label::new(None);
+    warning.set_wrap(true);
+    warning.set_xalign(0.0);
+    warning.add_css_class("error");
+    warning.set_visible(false);
+    content.append(&warning);
+
+    // Initial selection: current stored chord if present, else first free
+    // preference, else the custom entry.
+    if settings.shortcut_enabled && !settings.shortcut_binding.trim().is_empty() {
+        if let Some(chord) = &current_chord {
+            if let Some(idx) = choices
+                .iter()
+                .position(|c| Chord::parse(&c.binding).as_ref() == Some(chord))
+            {
+                preset_radios[idx].set_active(true);
+            } else {
+                custom_radio.set_active(true);
+                custom_entry.set_text(&settings.shortcut_binding);
+            }
+        } else {
+            custom_radio.set_active(true);
+            custom_entry.set_text(&settings.shortcut_binding);
+        }
+    } else if let Some(states) = &states {
+        if let Some(idx) = states
+            .iter()
+            .position(|state| matches!(state, ConflictState::Free))
+        {
+            preset_radios[idx].set_active(true);
+        } else {
+            custom_radio.set_active(true);
+        }
+    } else if let Some(first) = preset_radios.first() {
+        first.set_active(true);
+    } else {
+        custom_radio.set_active(true);
+    }
+
+    dialog.add_button("Disable shortcut", gtk4::ResponseType::Other(1));
+    dialog.add_button("Cancel", gtk4::ResponseType::Cancel);
+    dialog.add_button("Apply", gtk4::ResponseType::Ok);
+
+    {
+        let st_resp = st.clone();
+        let preset_radios = preset_radios.clone();
+        let choices = choices.clone();
+        let custom_radio = custom_radio.clone();
+        let custom_entry = custom_entry.clone();
+        let warning = warning.clone();
+        let on_changed = on_changed.clone();
+        dialog.connect_response(move |d, response| {
+            if response == gtk4::ResponseType::Cancel || response == gtk4::ResponseType::DeleteEvent
+            {
+                d.close();
+                return;
+            }
+            if response == gtk4::ResponseType::Other(1) {
+                let outcome = apply_shortcut_from_ui(&st_resp, None);
+                if outcome == SetupOutcome::Disabled {
+                    if let Some(cb) = &on_changed {
+                        cb(&outcome);
+                    }
+                    d.close();
+                } else {
+                    warning.set_text(&format!("Shortcut was not disabled: {}", outcome.message()));
+                    warning.set_visible(true);
+                }
+                return;
+            }
+            if response != gtk4::ResponseType::Ok {
+                d.close();
+                return;
+            }
+            let chord = if custom_radio.is_active() {
+                let raw = custom_entry.text().to_string();
+                match Chord::parse(raw.trim()) {
+                    Some(chord) => chord,
+                    None => {
+                        warning.set_text(
+                            "Enter a valid shortcut, for example <Super>k or Ctrl+Alt+Space",
+                        );
+                        warning.set_visible(true);
+                        return;
+                    }
+                }
+            } else {
+                let selected = preset_radios.iter().position(|r| r.is_active());
+                match selected
+                    .and_then(|idx| choices.get(idx))
+                    .and_then(|choice| Chord::parse(&choice.binding))
+                {
+                    Some(chord) => chord,
+                    None => {
+                        warning.set_text("Choose a shortcut first");
+                        warning.set_visible(true);
+                        return;
+                    }
+                }
+            };
+            let outcome = apply_shortcut_from_ui(&st_resp, Some(&chord));
+            if matches!(outcome, SetupOutcome::Configured { .. }) {
+                if let Some(cb) = &on_changed {
+                    cb(&outcome);
+                }
+                d.close();
+            } else {
+                warning.set_text(&outcome.message());
+                warning.set_visible(true);
+            }
+        });
+    }
+    let st_destroy = st.clone();
+    dialog.connect_destroy(move |_| {
+        let mut l = st_destroy.borrow_mut();
+        l.open_dialogs = l.open_dialogs.saturating_sub(1);
+    });
+    dialog.present();
+}
+
+// --- icons & small widget builders ------------------------------------------
+
+fn resolve_symbolic(icon_theme: &gtk4::IconTheme, candidates: &[&str]) -> Option<String> {
+    candidates
+        .iter()
+        .find(|name| icon_theme.has_icon(name))
+        .map(|name| (*name).to_string())
+}
+
+fn ghost_button(
+    label: &str,
+    icon_candidates: &[&str],
+    icon_theme: &gtk4::IconTheme,
+    tooltip: &str,
+    accessible: &str,
+) -> gtk4::Button {
+    let btn = gtk4::Button::new();
+    btn.add_css_class("keyriven-ghost-btn");
+    // Clicking a header control must not steal the query focus.
+    btn.set_focus_on_click(false);
+    btn.set_valign(gtk4::Align::Center);
+    let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    if let Some(name) = resolve_symbolic(icon_theme, icon_candidates) {
+        let img = gtk4::Image::from_icon_name(&name);
+        img.set_pixel_size(15);
+        img.set_valign(gtk4::Align::Center);
+        img.set_accessible_role(gtk4::AccessibleRole::Presentation);
+        content.append(&img);
+    }
+    let text = gtk4::Label::new(Some(label));
+    text.set_valign(gtk4::Align::Center);
+    content.append(&text);
+    btn.set_child(Some(&content));
+    btn.set_tooltip_text(Some(tooltip));
+    btn.update_property(&[gtk4::accessible::Property::Label(accessible)]);
+    btn
+}
+
+fn icon_tile(child: &impl IsA<gtk4::Widget>) -> gtk4::Overlay {
+    let tile = gtk4::Overlay::new();
+    tile.add_css_class("keyriven-monogram");
+    tile.set_size_request(ICON_BOX, ICON_BOX);
+    tile.set_halign(gtk4::Align::Center);
+    tile.set_valign(gtk4::Align::Center);
+    tile.set_accessible_role(gtk4::AccessibleRole::Presentation);
+    let base = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    base.set_size_request(ICON_BOX, ICON_BOX);
+    base.set_can_target(false);
+    tile.set_child(Some(&base));
+    let widget = child.upcast_ref::<gtk4::Widget>();
+    widget.set_halign(gtk4::Align::Center);
+    widget.set_valign(gtk4::Align::Center);
+    widget.set_can_target(false);
+    tile.add_overlay(child);
+    tile
+}
+
+fn monogram_tile(glyph: &str) -> gtk4::Widget {
+    let label = gtk4::Label::new(Some(glyph));
+    label.set_xalign(0.5);
+    label.set_yalign(0.5);
+    icon_tile(&label).upcast()
+}
+
+fn symbolic_tile(name: &str) -> gtk4::Widget {
+    let img = gtk4::Image::from_icon_name(name);
+    img.set_pixel_size(17);
+    img.set_accessible_role(gtk4::AccessibleRole::Presentation);
+    icon_tile(&img).upcast()
+}
+
+/// Real theme/file icon for apps; monogram tile when the icon is missing.
+/// Never returns a broken-image glyph.
+fn build_row_icon(icon: &RowIcon, icon_theme: &gtk4::IconTheme) -> Option<gtk4::Widget> {
+    match icon {
+        RowIcon::App { name, monogram } => {
+            if let Some(name) = name {
+                if name.starts_with('/') {
+                    if std::path::Path::new(name).is_file() {
+                        let img = gtk4::Image::from_file(name);
+                        img.set_pixel_size(ICON_BOX);
+                        img.set_size_request(ICON_BOX, ICON_BOX);
+                        img.set_halign(gtk4::Align::Center);
+                        img.set_valign(gtk4::Align::Center);
+                        img.set_accessible_role(gtk4::AccessibleRole::Presentation);
+                        return Some(img.upcast());
+                    }
+                } else if icon_theme.has_icon(name) {
+                    let img = gtk4::Image::from_icon_name(name);
+                    img.set_pixel_size(ICON_BOX);
+                    img.set_size_request(ICON_BOX, ICON_BOX);
+                    img.set_halign(gtk4::Align::Center);
+                    img.set_valign(gtk4::Align::Center);
+                    img.set_accessible_role(gtk4::AccessibleRole::Presentation);
+                    return Some(img.upcast());
+                }
+            }
+            Some(monogram_tile(monogram))
+        }
+        RowIcon::Symbolic {
+            candidates,
+            fallback,
+        } => match resolve_symbolic(icon_theme, candidates) {
+            Some(name) => Some(symbolic_tile(&name)),
+            None => Some(monogram_tile(fallback)),
+        },
+        RowIcon::Monogram(glyph) => Some(monogram_tile(glyph)),
+        RowIcon::None => None,
+    }
+}
+
+fn build_help_popover(help_btn: &gtk4::Button) -> gtk4::Popover {
+    let popover = gtk4::Popover::new();
+    popover.add_css_class("keyriven-help");
+    popover.set_has_arrow(false);
+    // The palette is keyboard-first: opening help must not steal focus from
+    // the query entry, so typing or Esc continues to work while it is shown.
+    popover.set_focusable(false);
+    // Keep the panel inside the palette's right gutter instead of centering
+    // it on the Help button and spilling past the card edge.
+    popover.set_halign(gtk4::Align::End);
+
+    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    body.set_size_request(388, -1);
+
+    let title = gtk4::Label::new(Some("Search prefixes"));
+    title.add_css_class("keyriven-help-title");
+    title.set_xalign(0.0);
+    let sub = gtk4::Label::new(Some("Type one at the start of a query."));
+    sub.add_css_class("keyriven-help-sub");
+    sub.set_xalign(0.0);
+    body.append(&title);
+    body.append(&sub);
+
+    let grid = gtk4::Grid::new();
+    grid.set_column_spacing(12);
+    grid.set_row_spacing(7);
+    grid.set_margin_top(10);
+    grid.set_hexpand(true);
+    for (i, entry) in present::HELP_ENTRIES.iter().enumerate() {
+        let chip = gtk4::Label::new(Some(entry.key));
+        chip.add_css_class("keyriven-chip");
+        chip.set_halign(gtk4::Align::Center);
+        chip.set_valign(gtk4::Align::Center);
+        let name = gtk4::Label::new(Some(entry.title));
+        name.add_css_class("keyriven-help-name");
+        name.set_xalign(0.0);
+        name.set_hexpand(true);
+        let example = gtk4::Label::new(Some(entry.example));
+        example.add_css_class("keyriven-help-example");
+        example.set_xalign(1.0);
+        grid.attach(&chip, 0, i as i32, 1, 1);
+        grid.attach(&name, 1, i as i32, 1, 1);
+        grid.attach(&example, 2, i as i32, 1, 1);
+    }
+    body.append(&grid);
+
+    let sep = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    sep.add_css_class("keyriven-help-sep");
+    sep.set_size_request(-1, 1);
+    body.append(&sep);
+
+    let kbd = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+    for shortcut in present::HELP_SHORTCUTS {
+        let item = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
+        item.set_valign(gtk4::Align::Center);
+        let key = gtk4::Label::new(Some(shortcut.keycap));
+        key.add_css_class("keyriven-keycap");
+        key.set_valign(gtk4::Align::Center);
+        let label = gtk4::Label::new(Some(shortcut.label));
+        label.add_css_class("keyriven-help-kbd");
+        label.set_valign(gtk4::Align::Center);
+        item.append(&key);
+        item.append(&label);
+        kbd.append(&item);
+    }
+    body.append(&kbd);
+
+    let note = gtk4::Label::new(Some(present::HELP_NOTE));
+    note.add_css_class("keyriven-help-note");
+    note.set_xalign(0.0);
+    note.set_margin_top(8);
+    body.append(&note);
+
+    popover.set_child(Some(&body));
+    popover.set_parent(help_btn);
+    popover
+}
+
+// --- appearance -----------------------------------------------------------
+
+/// System dark preference from the active GTK theme name, falling back to
+/// GTK's prefer-dark flag when the theme name carries no explicit variant.
+fn detect_system_dark(settings: &gtk4::Settings) -> bool {
+    let name = settings
+        .gtk_theme_name()
+        .map(|name| name.to_ascii_lowercase())
+        .unwrap_or_default();
+    if name.contains("dark") || name.contains("inverse") {
+        return true;
+    }
+    if name.contains("light") || name == "highcontrast" {
+        return false;
+    }
+    settings.is_gtk_application_prefer_dark_theme()
+}
+
+fn apply_appearance(l: &Launcher) {
+    let mode = theme::resolve_mode(l.settings.color_scheme, l.system_dark);
+    let display = gtk4::prelude::RootExt::display(&l.window);
+    // Only the card surface is subtly translucent (84-85% opaque), and only
+    // when a compositor can blend it; otherwise fall back to an opaque
+    // rectangle with no transparent margins.
+    let composited = display.is_composited();
+    let palette = theme::palette(mode, l.settings.accent, composited);
+    let prefer_dark = match l.settings.color_scheme {
+        ColorScheme::Dark => true,
+        ColorScheme::Light => false,
+        ColorScheme::System => mode == PaletteMode::Dark,
+    };
+    {
+        let gtk_settings = gtk4::Settings::for_display(&display);
+        gtk_settings.set_property("gtk-application-prefer-dark-theme", prefer_dark);
+    }
+    let margin = if composited { SHADOW_MARGIN } else { 0 };
+    l.card.set_margin_top(margin);
+    l.card.set_margin_bottom(margin);
+    l.card.set_margin_start(margin);
+    l.card.set_margin_end(margin);
+    l.window.set_default_size(CARD_WIDTH + 2 * margin, -1);
+    l.window.queue_resize();
+    l.css.load_from_data(&theme::css(&palette));
+    gtk4::style_context_remove_provider_for_display(&display, &l.css);
+    gtk4::style_context_add_provider_for_display(
+        &display,
+        &l.css,
+        gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+}
+
+// --- show / hide / help -----------------------------------------------------
+
+/// Return keyboard focus to the query entry, including after GTK finishes
+/// its own focus restoration when a popover or dialog closes.
+fn focus_entry(st: &Rc<RefCell<Launcher>>) {
+    let entry = st.borrow().entry.clone();
+    entry.grab_focus();
+    entry.set_position(-1);
+    let entry_idle = entry.clone();
+    glib::idle_add_local_once(move || {
+        if entry_idle.is_realized() {
+            entry_idle.grab_focus();
+            entry_idle.set_position(-1);
+        }
+    });
+}
+
+fn show_launcher(st: &Rc<RefCell<Launcher>>) {
+    refresh(st);
+    let l = st.borrow();
+    l.window.present();
+    l.entry.grab_focus();
+}
+
+/// Cancel a pending debounce timer, if any. Safe to call after the timer
+/// already fired: the callback clears the handle before doing its work, so
+/// a stored `SourceId` here always refers to a live source.
+fn cancel_debounce(l: &mut Launcher) {
+    if let Some(src) = l.debounce.take() {
+        src.remove();
+    }
+}
+
+fn hide_launcher(st: &Rc<RefCell<Launcher>>) {
+    // Invalidate any in-flight AI request: its late result/error must not
+    // pop up over the next query. (set_text("") below also invalidates via
+    // on_query_changed; doing it here covers the already-empty case.)
+    {
+        let mut l = st.borrow_mut();
+        l.ai_tracker.invalidate();
+        cancel_debounce(&mut l);
+    }
+    close_help(st);
+    // Extract the entry first so no borrow is held while set_text fires
+    // the changed callback (which takes borrow_mut).
+    let entry = st.borrow().entry.clone();
+    entry.set_text("");
+    let l = st.borrow();
+    hide_detail(&l);
+    set_status(&l, None);
+    l.window.hide();
+}
+
+fn toggle_help(st: &Rc<RefCell<Launcher>>) {
+    let (popover, visible) = {
+        let l = st.borrow();
+        (l.help_popover.clone(), l.help_popover.is_visible())
+    };
+    if visible {
+        st.borrow_mut().help_open = false;
+        popover.popdown();
+    } else {
+        st.borrow_mut().help_open = true;
+        popover.popup();
+    }
+}
+
+fn close_help(st: &Rc<RefCell<Launcher>>) {
+    let (popover, visible) = {
+        let l = st.borrow();
+        (l.help_popover.clone(), l.help_popover.is_visible())
+    };
+    if visible {
+        st.borrow_mut().help_open = false;
+        popover.popdown();
+    }
+}
+
+fn on_help_closed(st: &Rc<RefCell<Launcher>>) {
+    let window = {
+        let mut l = st.borrow_mut();
+        l.help_open = false;
+        // GTK can leave the popover's anchor stuck in its prelight state
+        // after the popup surface goes away; clear it so Help stays quiet.
+        l.help_btn.unset_state_flags(gtk4::StateFlags::PRELIGHT);
+        l.window.clone()
+    };
+    if !window.is_visible() {
+        return;
+    }
+    if !window.is_active() {
+        // Focus left the launcher while the help popover was open.
+        hide_launcher(st);
+    } else {
+        focus_entry(st);
+    }
+}
+
+/// Keyboard handling while the help popover holds the grab. Typing closes the
+/// popover and forwards the keystroke to the query entry so there is no dead
+/// end; navigation keys keep working and Enter only dismisses (never runs the
+/// selected action by surprise).
+fn on_help_key(st: &Rc<RefCell<Launcher>>, key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
+    let ctrl = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
+    let alt = modifiers.contains(gdk::ModifierType::ALT_MASK);
+    let forward_char = |ch: Option<char>| -> bool {
+        let Some(ch) = ch.filter(|c| !c.is_control()) else {
+            return false;
+        };
+        close_help(st);
+        let entry = st.borrow().entry.clone();
+        let mut text = entry.text().to_string();
+        text.push(ch);
+        entry.set_text(&text);
+        entry.set_position(-1);
+        focus_entry(st);
+        true
+    };
+    match key {
+        gdk::Key::Escape | gdk::Key::F1 | gdk::Key::Return | gdk::Key::KP_Enter => {
+            close_help(st);
+            focus_entry(st);
+            true
+        }
+        gdk::Key::Down | gdk::Key::KP_Down => {
+            close_help(st);
+            focus_entry(st);
+            move_selection(st, 1);
+            true
+        }
+        gdk::Key::Up | gdk::Key::KP_Up => {
+            close_help(st);
+            focus_entry(st);
+            move_selection(st, -1);
+            true
+        }
+        gdk::Key::Page_Down => {
+            close_help(st);
+            focus_entry(st);
+            move_selection(st, 5);
+            true
+        }
+        gdk::Key::Page_Up => {
+            close_help(st);
+            focus_entry(st);
+            move_selection(st, -5);
+            true
+        }
+        gdk::Key::comma if ctrl => {
+            close_help(st);
+            open_settings(st);
+            true
+        }
+        gdk::Key::q if ctrl => {
+            hide_launcher(st);
+            true
+        }
+        gdk::Key::BackSpace if !ctrl && !alt => {
+            close_help(st);
+            let entry = st.borrow().entry.clone();
+            let text = entry.text().to_string();
+            let mut chars: Vec<char> = text.chars().collect();
+            chars.pop();
+            let trimmed: String = chars.into_iter().collect();
+            entry.set_text(&trimmed);
+            entry.set_position(-1);
+            focus_entry(st);
+            true
+        }
+        _ if !ctrl && !alt => forward_char(key.to_unicode()),
+        _ => false,
+    }
+}
+
+fn hide_detail(l: &Launcher) {
+    l.detail.set_visible(false);
+    l.detail_text.buffer().set_text("");
+}
+
+fn show_detail(l: &Launcher, text: &str) {
+    l.detail_text.buffer().set_text(text);
+    l.detail.set_visible(true);
+}
+
+fn set_status(l: &Launcher, text: Option<&str>) {
+    match text {
+        Some(t) => {
+            l.status.set_text(t);
+            l.status.set_visible(true);
+        }
+        None => l.status.set_visible(false),
+    }
+}
+
+/// Clear a transient "in progress" status once its request settles, without
+/// touching unrelated feedback such as "Copied to clipboard".
+fn clear_progress_status(l: &Launcher) {
+    let text = l.status.text();
+    if text == "Asking engine…" || text == "Running…" {
+        set_status(l, None);
+    }
+}
+
+// --- query handling -----------------------------------------------------------
+
+fn on_query_changed(st: &Rc<RefCell<Launcher>>, text: &str) {
+    // Typing dismisses the help popover; the query entry is the focus again.
+    close_help(st);
+    {
+        let mut l = st.borrow_mut();
+        cancel_debounce(&mut l);
+        // Any keystroke invalidates an in-flight AI request: its result or
+        // error belongs to the previous query and must be dropped on arrival.
+        l.ai_tracker.invalidate();
+        l.pending = None;
+        l.engine_items.clear();
+        l.engine_notice = None;
+        hide_detail(&l);
+        set_status(&l, None);
+    }
+    // Engine queries (=/>/@ unchanged, or `/` stripped to a plain search)
+    // go through engine_query(); invalid `/` queries (empty remainder or a
+    // remainder starting with a special prefix) return None and are never
+    // forwarded — compute_rows shows a hint for them instead. Plain local
+    // typing and `?` queries never touch the engine.
+    if engine_query(text).is_some() {
+        // Debounce engine searches.
+        let st2 = st.clone();
+        let query = text.to_string();
+        let src = glib::timeout_add_local_once(Duration::from_millis(150), move || {
+            // The timer fired, so its SourceId is dead: clear the handle
+            // BEFORE any other work, otherwise the next query change would
+            // call remove() on an already-removed source and panic.
+            st2.borrow_mut().debounce = None;
+            // Re-resolve at fire time so only a validated query is sent.
+            if let Some(engine_q) = engine_query(&query) {
+                let engine_q = engine_q.to_string();
+                engine_search(&st2, &engine_q);
+            }
+        });
+        let mut l = st.borrow_mut();
+        l.debounce = Some(src);
+        set_status(&l, Some("Asking engine…"));
+    }
+    refresh(st);
+}
+
+fn on_enter(st: &Rc<RefCell<Launcher>>) {
+    let (text, pending_ai_row) = {
+        let l = st.borrow();
+        (l.entry.text().to_string(), {
+            let idx = l
+                .list
+                .selected_row()
+                .map(|r| r.index() as usize)
+                .unwrap_or(0);
+            l.rows.get(idx).cloned()
+        })
+    };
+    if ai_question(&text).is_some() {
+        submit_ai(st, &text);
+        return;
+    }
+    if let Some(row) = pending_ai_row {
+        if matches!(row, RowKind::AiSubmit) {
+            submit_ai(st, &text);
+            return;
+        }
+    }
+    let idx = {
+        let l = st.borrow();
+        l.list
+            .selected_row()
+            .map(|r| r.index() as usize)
+            .unwrap_or(0)
+    };
+    activate_row(st, idx);
+}
+
+fn on_key(st: &Rc<RefCell<Launcher>>, key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
+    let ctrl = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
+    match key {
+        gdk::Key::Escape => {
+            if st.borrow().help_popover.is_visible() {
+                close_help(st);
+                focus_entry(st);
+            } else {
+                hide_launcher(st);
+            }
+            true
+        }
+        gdk::Key::F1 => {
+            toggle_help(st);
+            true
+        }
+        gdk::Key::Down | gdk::Key::KP_Down => {
+            move_selection(st, 1);
+            true
+        }
+        gdk::Key::Up | gdk::Key::KP_Up => {
+            move_selection(st, -1);
+            true
+        }
+        gdk::Key::Page_Down => {
+            move_selection(st, 5);
+            true
+        }
+        gdk::Key::Page_Up => {
+            move_selection(st, -5);
+            true
+        }
+        gdk::Key::comma if ctrl => {
+            close_help(st);
+            open_settings(st);
+            true
+        }
+        gdk::Key::q if ctrl => {
+            hide_launcher(st);
+            true
+        }
+        gdk::Key::n if ctrl => {
+            move_selection(st, 1);
+            true
+        }
+        gdk::Key::p if ctrl => {
+            move_selection(st, -1);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn actionable_indices(l: &Launcher) -> Vec<usize> {
+    l.rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.actionable())
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn move_selection(st: &Rc<RefCell<Launcher>>, delta: i32) {
+    let l = st.borrow();
+    let actions = actionable_indices(&l);
+    if actions.is_empty() {
+        return;
+    }
+    let current = l
+        .list
+        .selected_row()
+        .map(|r| r.index() as usize)
+        .unwrap_or(actions[0]);
+    let pos = actions.iter().position(|&i| i == current).unwrap_or(0) as i32;
+    let next = (pos + delta).clamp(0, actions.len() as i32 - 1) as usize;
+    if let Some(row) = l.list.row_at_index(actions[next] as i32) {
+        l.list.select_row(Some(&row));
+    }
+}
+
+// --- row building ---------------------------------------------------------------
+
+fn make_row(kind: &RowKind, copy: &RowCopy, icon_theme: &gtk4::IconTheme) -> gtk4::ListBoxRow {
+    let row = gtk4::ListBoxRow::new();
+    let actionable = kind.actionable();
+    row.set_selectable(actionable);
+    row.set_activatable(actionable);
+    row.set_can_focus(false);
+    row.set_focus_on_click(false);
+
+    let pill = gtk4::Overlay::new();
+    pill.add_css_class("keyriven-row");
+    if !actionable {
+        pill.add_css_class("is-status");
+    }
+
+    let content = gtk4::Box::new(gtk4::Orientation::Horizontal, present::ICON_GAP);
+    content.add_css_class("keyriven-row-content");
+    content.set_valign(gtk4::Align::Center);
+
+    if let Some(icon) = build_row_icon(&copy.icon, icon_theme) {
+        content.append(&icon);
+    }
+
+    let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    text_col.set_hexpand(true);
+    text_col.set_valign(gtk4::Align::Center);
+
+    if actionable {
+        let title = gtk4::Label::new(Some(&copy.title));
+        title.add_css_class("keyriven-title");
+        title.set_xalign(0.0);
+        title.set_hexpand(true);
+        title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        // Cap natural width so long names never widen the 660px palette.
+        title.set_max_width_chars(30);
+        text_col.append(&title);
+        if let Some(subtitle) = &copy.subtitle {
+            let sub = gtk4::Label::new(Some(subtitle));
+            sub.add_css_class("keyriven-subtitle");
+            sub.set_xalign(0.0);
+            sub.set_hexpand(true);
+            if copy.subtitle_wrap {
+                // Confirmation details and AI notes wrap in full.
+                sub.set_wrap(true);
+                sub.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+                sub.set_max_width_chars(56);
+            } else {
+                sub.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                sub.set_max_width_chars(46);
+            }
+            text_col.append(&sub);
+        }
+    } else {
+        let text = gtk4::Label::new(Some(&copy.title));
+        text.add_css_class("keyriven-status-text");
+        text.set_xalign(0.0);
+        text.set_hexpand(true);
+        text.set_wrap(true);
+        text.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        text.set_max_width_chars(76);
+        text_col.append(&text);
+    }
+    content.append(&text_col);
+
+    if let Some(meta) = copy.meta {
+        let meta_label = gtk4::Label::new(Some(meta));
+        meta_label.add_css_class("keyriven-meta");
+        meta_label.set_xalign(1.0);
+        meta_label.set_halign(gtk4::Align::End);
+        meta_label.set_valign(gtk4::Align::Center);
+        content.append(&meta_label);
+    }
+
+    pill.set_child(Some(&content));
+    if actionable {
+        // Slim centered beam at the leading edge, revealed by `.is-selected`.
+        let beam = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        beam.add_css_class("keyriven-beam");
+        beam.set_size_request(3, 20);
+        beam.set_halign(gtk4::Align::Start);
+        beam.set_valign(gtk4::Align::Center);
+        beam.set_can_target(false);
+        pill.add_overlay(&beam);
+    }
+    row.set_child(Some(&pill));
+    row.update_property(&[gtk4::accessible::Property::Label(&copy.accessible)]);
+    row
+}
+
+fn refresh(st: &Rc<RefCell<Launcher>>) {
+    // Compute rows from a snapshot, store them, then render.
+    let rows = {
+        let l = st.borrow();
+        compute_rows(&l)
+    };
+    {
+        let mut l = st.borrow_mut();
+        l.rows = rows;
+    }
+    let l = st.borrow();
+    render_rows_snap(&l);
+}
+
+fn compute_rows(l: &Launcher) -> Vec<RowKind> {
+    let query = l.entry.text();
+    let ctx = RowContext {
+        query: query.as_str(),
+        apps: &l.apps,
+        usage: &l.usage,
+        quicklinks: &l.settings.quicklinks,
+        engine_items: &l.engine_items,
+        engine_pending: l.pending.is_some(),
+        engine_notice: l.engine_notice.as_deref(),
+        ai_pending: l.ai_tracker.is_pending(),
+    };
+    present::compute_rows(&ctx)
+}
+
+/// Natural height of one row at the palette's inner width.
+fn row_natural_height(row: &gtk4::ListBoxRow) -> i32 {
+    let (_, natural, _, _) = row.measure(gtk4::Orientation::Vertical, CARD_WIDTH);
+    natural.max(1)
+}
+
+/// Size the viewport to whole rows only: at most six rows, and never a
+/// partially visible row at rest. Heights are measured so larger font
+/// scales grow the rows (and window) instead of clipping text.
+fn update_list_viewport(l: &Launcher) {
+    let mut heights = Vec::new();
+    let mut i = 0;
+    while let Some(row) = l.list.row_at_index(i) {
+        heights.push(row_natural_height(&row));
+        i += 1;
+    }
+    let total: i32 = heights.iter().sum();
+    let first_six: i32 = heights.iter().take(VISIBLE_ROWS).sum();
+    let height = if heights.len() > VISIBLE_ROWS {
+        first_six
+    } else {
+        total
+    }
+    .max(1);
+    l.scroller.set_propagate_natural_height(true);
+    l.scroller.set_min_content_height(height);
+    l.scroller.set_max_content_height(height);
+    l.window.queue_resize();
+}
+
+/// Vertical offset and height of row `idx` inside the list, measured with
+/// the same widths used for the viewport sizing.
+fn row_bounds(l: &Launcher, idx: usize) -> (f64, f64) {
+    let mut y = 0.0;
+    let mut height = 0.0;
+    for i in 0..=idx {
+        let Some(row) = l.list.row_at_index(i as i32) else {
+            break;
+        };
+        let h = f64::from(row_natural_height(&row));
+        if i == idx {
+            height = h;
+        } else {
+            y += h;
+        }
+    }
+    (y, height)
+}
+
+/// Keep the selected row fully visible (and only whole rows on screen).
+fn ensure_row_visible(l: &Launcher, idx: usize) {
+    let adj = l.scroller.vadjustment();
+    if idx == 0 {
+        if adj.value() > 0.5 {
+            adj.set_value(0.0);
+        }
+        return;
+    }
+    let page = adj.page_size();
+    if page <= 0.0 {
+        return;
+    }
+    let (y, h) = row_bounds(l, idx);
+    let upper = adj.upper().max(page);
+    let max_value = (upper - page).max(0.0);
+    let mut value = adj.value();
+    if y < value {
+        value = y;
+    } else if y + h > value + page + 0.5 {
+        value = y + h - page;
+    }
+    let value = value.clamp(0.0, max_value);
+    if (value - adj.value()).abs() > 0.5 {
+        adj.set_value(value);
+    }
+}
+
+fn on_row_selected(
+    st: &Rc<RefCell<Launcher>>,
+    list: &gtk4::ListBox,
+    selected: Option<&gtk4::ListBoxRow>,
+) {
+    // Keep `.is-selected` in sync (the beam and soft inset pill key off it).
+    let mut child = list.first_child();
+    while let Some(widget) = child {
+        if let Some(row) = widget.downcast_ref::<gtk4::ListBoxRow>() {
+            if let Some(pill) = row.child() {
+                if selected == Some(row) {
+                    pill.add_css_class("is-selected");
+                } else {
+                    pill.remove_css_class("is-selected");
+                }
+            }
+        }
+        child = widget.next_sibling();
+    }
+    let l = st.borrow();
+    let idx = selected.map(|row| row.index() as usize);
+    let action = idx
+        .and_then(|i| l.rows.get(i))
+        .and_then(|kind| row_copy(kind, &l.apps).action);
+    let hint = footer_hint(action);
+    l.footer_action.set_text(hint.label);
+    l.footer_keycap.set_text(hint.keycap);
+    if let Some(i) = idx {
+        ensure_row_visible(&l, i);
+    }
+}
+
+fn render_rows_snap(l: &Launcher) {
+    while let Some(child) = l.list.first_child() {
+        l.list.remove(&child);
+    }
+    let mut first: Option<gtk4::ListBoxRow> = None;
+    for kind in &l.rows {
+        let copy = row_copy(kind, &l.apps);
+        let row = make_row(kind, &copy, &l.icon_theme);
+        if kind.actionable() && first.is_none() {
+            first = Some(row.clone());
+        }
+        l.list.append(&row);
+    }
+    update_list_viewport(l);
+    match first {
+        Some(row) => {
+            l.list.select_row(Some(&row));
+        }
+        None => {
+            let hint = footer_hint(None);
+            l.footer_action.set_text(hint.label);
+            l.footer_keycap.set_text(hint.keycap);
+        }
+    }
+}
+
+// --- activation --------------------------------------------------------------
+
+fn activate_row(st: &Rc<RefCell<Launcher>>, idx: usize) {
+    let kind = {
+        let l = st.borrow();
+        l.rows.get(idx).cloned()
+    };
+    let Some(kind) = kind else { return };
+    match kind {
+        RowKind::App(id) => {
+            let ok = launch_app(&id);
+            {
+                let mut l = st.borrow_mut();
+                if ok {
+                    *l.usage.entry(id.clone()).or_insert(0) += 1;
+                    let usage = l.usage.clone();
+                    save_usage(&usage);
+                }
+            }
+            if ok {
+                hide_launcher(st);
+            } else {
+                set_status(&st.borrow(), Some("Failed to launch that app"));
+            }
+        }
+        RowKind::QuickLink(_, url) => {
+            let win = st.borrow().window.clone();
+            gtk4::show_uri(Some(&win), &url, 0);
+            hide_launcher(st);
+        }
+        RowKind::Engine(item) => match item.action {
+            Action::Copy => {
+                let l = st.borrow();
+                let display = gtk4::prelude::RootExt::display(&l.window);
+                display.clipboard().set_text(&item.value);
+                set_status(&l, Some(&format!("Copied to clipboard: {}", item.value)));
+            }
+            Action::Display => {
+                let l = st.borrow();
+                show_detail(&l, &item.value);
+                set_status(&l, Some(&item.subtitle));
+            }
+            Action::Confirm => open_confirm(st, item),
+        },
+        RowKind::AiSubmit => {
+            let text = st.borrow().entry.text().to_string();
+            submit_ai(st, &text);
+        }
+        RowKind::AiAnswer(answer) => {
+            let l = st.borrow();
+            show_detail(&l, &answer);
+            set_status(&l, Some("Answer from your AI provider"));
+        }
+        RowKind::Status(_) => {}
+    }
+}
+
+// --- engine --------------------------------------------------------------------
+
+fn engine_search(st: &Rc<RefCell<Launcher>>, query: &str) {
+    let engine = st.borrow().engine.clone();
+    match engine.search(query) {
+        Ok(id) => {
+            let mut l = st.borrow_mut();
+            l.pending = Some((id, Instant::now(), PendingKind::Search));
+            l.engine_items.clear();
+            l.engine_notice = None;
+            set_status(&l, Some("Asking engine…"));
+            drop(l);
+            refresh(st);
+        }
+        Err(e) => {
+            let mut l = st.borrow_mut();
+            l.engine_notice = Some(format!("Engine unavailable: {e}"));
+            clear_progress_status(&l);
+            drop(l);
+            refresh(st);
+        }
+    }
+}
+
+fn poll_channels(st: &Rc<RefCell<Launcher>>) {
+    // Engine events.
+    let mut changed = false;
+    loop {
+        let event = { st.borrow().engine.try_recv() };
+        match event {
+            Some(EngineEvent::Response(resp)) => {
+                let mut l = st.borrow_mut();
+                let is_current = l.pending.map(|(id, ..)| id == resp.id).unwrap_or(false);
+                if !is_current {
+                    continue; // stale id: ignore per contract
+                }
+                l.pending = None;
+                clear_progress_status(&l);
+                if let Some(err) = resp.error {
+                    l.engine_notice = Some(err);
+                    l.engine_items.clear();
+                } else {
+                    l.engine_items = resp.items;
+                    l.engine_notice = None;
+                }
+                changed = true;
+            }
+            Some(EngineEvent::Exited) => {
+                let mut l = st.borrow_mut();
+                if let Some((_, _, kind)) = l.pending.take() {
+                    // A run that lost its engine has an unknown outcome:
+                    // withdraw the confirm row so it is not re-offered, and
+                    // warn instead of implying a simple retry.
+                    if kind == PendingKind::Run {
+                        l.engine_items.clear();
+                    }
+                    l.engine_notice = Some(kind.exited_message());
+                    clear_progress_status(&l);
+                    changed = true;
+                }
+            }
+            None => break,
+        }
+    }
+    // Engine timeout. The deadline depends on the request kind (see
+    // engine::PendingKind): `search` waits beyond the engine's 5 s search
+    // maximum, a confirmed `run` beyond its 120 s shell / 60 s MCP maxima,
+    // so legitimate operations are never raced by a flat 5 s deadline.
+    {
+        let mut l = st.borrow_mut();
+        if let Some((_, started, kind)) = l.pending {
+            if kind.timed_out(started, Instant::now()) {
+                l.pending = None;
+                // The confirmed operation may have run anyway: withdraw its
+                // confirm row so it is not re-offered for a blind rerun.
+                if kind == PendingKind::Run {
+                    l.engine_items.clear();
+                }
+                l.engine_notice = Some(kind.timeout_message());
+                clear_progress_status(&l);
+                changed = true;
+            }
+        }
+    }
+    // AI results. Each message carries the generation it was submitted
+    // under; anything whose generation is no longer current (the query
+    // changed or the launcher was hidden since submission) is stale and
+    // dropped without touching newer state.
+    loop {
+        let tagged = { st.borrow().ai_rx.try_recv() };
+        match tagged {
+            Ok((generation, result)) => {
+                let mut l = st.borrow_mut();
+                if !l.ai_tracker.complete(generation) {
+                    continue; // stale: never show, never clear newer pending
+                }
+                // Current, but re-check the route in case the text changed
+                // without a generation bump reaching us (defensive; every
+                // change bumps, so this normally agrees).
+                let still_ai = crate::search::route(&l.entry.text()) == crate::search::Route::Ai;
+                if still_ai {
+                    match result {
+                        Ok(answer) => {
+                            l.rows = vec![RowKind::AiAnswer(answer.clone())];
+                            show_detail(&l, &answer);
+                            set_status(&l, Some("AI answer — Esc to close"));
+                            render_rows_snap(&l);
+                        }
+                        Err(msg) => {
+                            l.rows = vec![RowKind::Status(msg)];
+                            render_rows_snap(&l);
+                        }
+                    }
+                }
+                changed = false; // already rendered (or deliberately dropped)
+            }
+            Err(_) => break,
+        }
+    }
+    if changed {
+        refresh(st);
+    }
+}
+
+// --- dialogs -------------------------------------------------------------------
+
+fn open_confirm(st: &Rc<RefCell<Launcher>>, item: EngineItem) {
+    let window = {
+        let mut l = st.borrow_mut();
+        l.open_dialogs += 1;
+        l.window.clone()
+    };
+    let dialog = gtk4::Dialog::new();
+    dialog.set_transient_for(Some(&window));
+    dialog.set_modal(true);
+    dialog.set_title(Some("Confirm"));
+    dialog.set_default_size(480, -1);
+    let content = dialog.content_area();
+    let title = gtk4::Label::new(Some(&item.title));
+    title.set_xalign(0.0);
+    title.set_wrap(true);
+    title.add_css_class("title-2");
+    let subtitle = gtk4::Label::new(Some(&item.subtitle));
+    subtitle.set_xalign(0.0);
+    subtitle.set_wrap(true);
+    subtitle.add_css_class("dim-label");
+    content.append(&title);
+    content.append(&subtitle);
+    content.set_margin_start(18);
+    content.set_margin_end(18);
+    content.set_margin_top(14);
+    content.set_margin_bottom(14);
+    dialog.add_button("Cancel", gtk4::ResponseType::Cancel);
+    dialog.add_button("Confirm", gtk4::ResponseType::Ok);
+
+    let st2 = st.clone();
+    let value = item.value.clone();
+    dialog.connect_response(move |d, response| {
+        if response == gtk4::ResponseType::Ok {
+            // Send the opaque token unchanged, per contract.
+            let engine = st2.borrow().engine.clone();
+            match engine.run(&value) {
+                Ok(id) => {
+                    let mut l = st2.borrow_mut();
+                    l.pending = Some((id, Instant::now(), PendingKind::Run));
+                    set_status(&l, Some("Running…"));
+                }
+                Err(e) => {
+                    let mut l = st2.borrow_mut();
+                    l.engine_notice = Some(format!("Engine unavailable: {e}"));
+                }
+            }
+            refresh(&st2);
+        }
+        d.close();
+    });
+    let st3 = st.clone();
+    dialog.connect_destroy(move |_| {
+        {
+            let mut l = st3.borrow_mut();
+            l.open_dialogs = l.open_dialogs.saturating_sub(1);
+        }
+        focus_entry(&st3);
+    });
+    dialog.present();
+}
+
+fn open_settings(st: &Rc<RefCell<Launcher>>) {
+    close_help(st);
+    let (window, settings, session, executable) = {
+        let mut l = st.borrow_mut();
+        l.open_dialogs += 1;
+        (
+            l.window.clone(),
+            l.settings.clone(),
+            l.session.clone(),
+            l.executable.clone(),
+        )
+    };
+    let status_runner = ProcessGSettings::new();
+    let initial_shortcut_status =
+        current_shortcut_status(&settings, &session, &status_runner, &executable);
+    let dialog = gtk4::Dialog::new();
+    dialog.set_transient_for(Some(&window));
+    dialog.set_modal(true);
+    dialog.set_title(Some("Keyriven Settings"));
+    dialog.set_default_size(560, -1);
+
+    let content = dialog.content_area();
+    content.set_margin_start(18);
+    content.set_margin_end(18);
+    content.set_margin_top(14);
+    content.set_margin_bottom(14);
+    content.set_spacing(12);
+
+    let grid = gtk4::Grid::new();
+    grid.set_row_spacing(10);
+    grid.set_column_spacing(12);
+    grid.set_column_homogeneous(false);
+
+    let scheme_drop = gtk4::DropDown::from_strings(&["System", "Light", "Dark"]);
+    scheme_drop.set_selected(match settings.color_scheme {
+        ColorScheme::System => 0,
+        ColorScheme::Light => 1,
+        ColorScheme::Dark => 2,
+    });
+    // Stored keys stay blue|teal|rose; the default "blue" key now renders
+    // as the palette's lavender accent, so label it honestly.
+    let accent_drop = gtk4::DropDown::from_strings(&["Lavender", "Teal", "Rose"]);
+    accent_drop.set_selected(match settings.accent {
+        Accent::Blue => 0,
+        Accent::Teal => 1,
+        Accent::Rose => 2,
+    });
+    let base_entry = gtk4::Entry::new();
+    base_entry.set_text(&settings.ai_base_url);
+    base_entry.set_hexpand(true);
+    let model_entry = gtk4::Entry::new();
+    model_entry.set_text(&settings.ai_model);
+    model_entry.set_hexpand(true);
+
+    let ql_text = gtk4::TextView::new();
+    ql_text.set_wrap_mode(gtk4::WrapMode::WordChar);
+    ql_text.set_hexpand(true);
+    let ql_initial: Vec<String> = settings
+        .quicklinks
+        .iter()
+        .map(|q| format!("{} | {}", q.label, q.url))
+        .collect();
+    ql_text.buffer().set_text(&ql_initial.join("\n"));
+    let ql_scroll = gtk4::ScrolledWindow::new();
+    ql_scroll.set_child(Some(&ql_text));
+    ql_scroll.set_min_content_height(90);
+    ql_scroll.set_propagate_natural_height(true);
+
+    let shortcut_status = gtk4::Label::new(Some(&initial_shortcut_status));
+    shortcut_status.set_xalign(0.0);
+    shortcut_status.set_wrap(true);
+    shortcut_status.set_hexpand(true);
+    let change_shortcut_btn = gtk4::Button::with_label("Change shortcut…");
+    change_shortcut_btn.set_visible(session.is_gnome());
+    let shortcut_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    shortcut_row.append(&shortcut_status);
+    shortcut_row.append(&change_shortcut_btn);
+    let autostart_check =
+        gtk4::CheckButton::with_label("Start Keyriven with my desktop session (login)");
+    autostart_check.set_active(settings.autostart_enabled);
+
+    let mut row = 0;
+    let mut add_row = |label_text: &str, widget: &gtk4::Widget| {
+        let label = gtk4::Label::new(Some(label_text));
+        label.set_xalign(0.0);
+        grid.attach(&label, 0, row, 1, 1);
+        grid.attach(widget, 1, row, 1, 1);
+        row += 1;
+    };
+    add_row("Color scheme", scheme_drop.upcast_ref());
+    add_row("Accent", accent_drop.upcast_ref());
+    add_row("AI base URL", base_entry.upcast_ref());
+    add_row("AI model", model_entry.upcast_ref());
+    add_row("Quicklinks", ql_scroll.upcast_ref());
+    add_row("Toggle shortcut", shortcut_row.upcast_ref());
+    add_row("Start on login", autostart_check.upcast_ref());
+    content.append(&grid);
+
+    let hint = gtk4::Label::new(Some(
+        "Quicklinks: one per line as  Label | https://example.com\n\
+         AI key: set KEYRIVEN_AI_API_KEY in the environment — it is never stored here or logged.\n\
+         AI base URL/model can also be set with KEYRIVEN_AI_BASE_URL / KEYRIVEN_AI_MODEL.\n\n\
+         Toggle shortcut: managed as a GNOME custom keybinding on Ubuntu GNOME. Occupied built-in, custom and input-method shortcuts are never overwritten; changes are verified before being reported. Start on login uses the standard XDG autostart entry (keyriven.desktop). Manual instructions are in docs/desktop.md or scripts/setup-shortcut.sh.",
+    ));
+    hint.set_xalign(0.0);
+    hint.set_wrap(true);
+    hint.add_css_class("dim-label");
+    content.append(&hint);
+
+    let warning = gtk4::Label::new(None);
+    warning.set_xalign(0.0);
+    warning.set_wrap(true);
+    warning.add_css_class("error");
+    warning.set_visible(false);
+    content.append(&warning);
+
+    {
+        let st_btn = st.clone();
+        let status_label = shortcut_status.clone();
+        change_shortcut_btn.connect_clicked(move |_| {
+            let label_cb = status_label.clone();
+            let cb: ShortcutChanged = Rc::new(move |outcome| {
+                label_cb.set_text(&shortcut_status_from_outcome(outcome));
+            });
+            open_shortcut_chooser(&st_btn, Some(cb));
+        });
+    }
+    {
+        let st_a = st.clone();
+        let warning_a = warning.clone();
+        let check_a = autostart_check.clone();
+        let guard = Rc::new(Cell::new(false));
+        autostart_check.connect_toggled(move |btn| {
+            if guard.get() {
+                return;
+            }
+            let enabled = btn.is_active();
+            let result = apply_autostart_from_ui(&st_a, enabled);
+            match result {
+                AutostartOutcome::Enabled { .. }
+                | AutostartOutcome::Disabled { .. }
+                | AutostartOutcome::AlreadyDisabled => {
+                    warning_a.set_visible(false);
+                }
+                AutostartOutcome::Failed { message } => {
+                    warning_a.set_text(&format!("Start on login was not changed: {message}"));
+                    warning_a.set_visible(true);
+                    guard.set(true);
+                    check_a.set_active(!enabled);
+                    guard.set(false);
+                }
+            }
+        });
+    }
+
+    dialog.add_button("Cancel", gtk4::ResponseType::Cancel);
+    dialog.add_button("Save", gtk4::ResponseType::Ok);
+
+    let st2 = st.clone();
+    let warning2 = warning.clone();
+    dialog.connect_response(move |d, response| {
+        if response != gtk4::ResponseType::Ok {
+            d.close();
+            return;
+        }
+        let scheme = match scheme_drop.selected() {
+            1 => ColorScheme::Light,
+            2 => ColorScheme::Dark,
+            _ => ColorScheme::System,
+        };
+        let accent = match accent_drop.selected() {
+            1 => Accent::Teal,
+            2 => Accent::Rose,
+            _ => Accent::Blue,
+        };
+        let ql_buf = ql_text.buffer();
+        let (ql_start, ql_end) = ql_buf.bounds();
+        let ql_raw = ql_buf.text(&ql_start, &ql_end, false).to_string();
+        let mut quicklinks = Vec::new();
+        let mut error: Option<String> = None;
+        for line in ql_raw.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            match crate::settings::parse_quicklink(line) {
+                Ok(ql) => quicklinks.push(ql),
+                Err(e) => {
+                    error = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = error {
+            warning2.set_text(&format!("Quicklink not saved: {e}"));
+            warning2.set_visible(true);
+            return; // keep dialog open
+        }
+        let base = base_entry.text().to_string();
+        let model = model_entry.text().to_string();
+        if base.trim().is_empty() || model.trim().is_empty() {
+            warning2.set_text("AI base URL and model must not be empty.");
+            warning2.set_visible(true);
+            return;
+        }
+        let (
+            first_launch_complete,
+            welcome_done,
+            shortcut_enabled,
+            shortcut_binding,
+            autostart_enabled,
+        ) = {
+            let l = st2.borrow();
+            (
+                l.settings.first_launch_complete,
+                l.settings.welcome_done,
+                l.settings.shortcut_enabled,
+                l.settings.shortcut_binding.clone(),
+                l.settings.autostart_enabled,
+            )
+        };
+        let new_settings = Settings {
+            color_scheme: scheme,
+            accent,
+            ai_base_url: base.trim().to_string(),
+            ai_model: model.trim().to_string(),
+            quicklinks,
+            first_launch_complete,
+            welcome_done,
+            shortcut_enabled,
+            shortcut_binding,
+            autostart_enabled,
+        };
+        if let Err(e) = new_settings.save() {
+            warning2.set_text(&format!("Could not save settings: {e}"));
+            warning2.set_visible(true);
+            return;
+        }
+        {
+            let mut l = st2.borrow_mut();
+            l.settings = new_settings;
+            apply_appearance(&l);
+        }
+        refresh(&st2);
+        d.close();
+    });
+    let st3 = st.clone();
+    dialog.connect_destroy(move |_| {
+        {
+            let mut l = st3.borrow_mut();
+            l.open_dialogs = l.open_dialogs.saturating_sub(1);
+        }
+        focus_entry(&st3);
+    });
+    dialog.present();
+}
+
+// --- AI ----------------------------------------------------------------------
+
+fn submit_ai(st: &Rc<RefCell<Launcher>>, text: &str) {
+    let Some(question) = ai_question(text) else {
+        set_status(
+            &st.borrow(),
+            Some("Type a question after '?', then press Enter"),
+        );
+        return;
+    };
+    let question = question.to_string();
+    let (tx, config, generation) = {
+        let mut l = st.borrow_mut();
+        if l.ai_tracker.is_pending() {
+            return;
+        }
+        let generation = l.ai_tracker.begin();
+        (
+            l.ai_tx.clone(),
+            AiConfig::from_settings(&l.settings),
+            generation,
+        )
+    };
+    refresh(st);
+    std::thread::spawn(move || {
+        let result = ai::ask(&config, &question).map_err(|e| e.to_string());
+        let _ = tx.send((generation, result));
+    });
+}

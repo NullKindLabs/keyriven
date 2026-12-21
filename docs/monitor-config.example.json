@@ -1,0 +1,34 @@
+{
+  "enabled": false,
+  "pollIntervalSeconds": 10,
+  "sshTimeoutSeconds": 8,
+  "historyPoints": 60,
+  "topProcessCount": 5,
+  "hosts": [
+    {
+      "id": "workstation",
+      "name": "Workstation",
+      "sshAlias": "workstation",
+      "remoteCommand": "keyriven-monitor"
+    },
+    {
+      "id": "tailnet-box",
+      "name": "Tailnet box",
+      "sshAlias": "my-host.tailnet.ts.net",
+      "remoteCommand": "/usr/bin/keyriven-monitor"
+    }
+  ],
+  "alerts": {
+    "overheating": {
+      "enabled": false,
+      "temperatureC": 85
+    },
+    "memory": {
+      "enabled": false,
+      "usedPercent": 90
+    },
+    "disconnect": {
+      "enabled": false
+    }
+  }
+}

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Keyriven
+GenericName=Application Launcher
+Comment=Everything within reach. Keyboard-first launcher: apps, calculator, commands, tools and AI
+Exec=keyriven
+Icon=keyriven
+Terminal=false
+Categories=Utility;
+Keywords=launcher;search;run;calculator;
+StartupNotify=false
