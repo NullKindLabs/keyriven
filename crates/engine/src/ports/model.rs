@@ -5,6 +5,12 @@ pub const KIND_FILE: &str = "file";
 pub const KIND_CALCULATOR: &str = "calculator";
 pub const KIND_HINT: &str = "hint";
 
+/// Built-in Keyriven Monitor launcher command catalog id. On an empty query
+/// the core keeps this actionable command pinned as the second row behind a
+/// meaningful first app (native clients provide an Applications fallback when
+/// their app catalog is still empty).
+pub const MONITOR_COMMAND_ID: &str = "io.github.prakhar-1005.keyriven.monitor-command";
+
 pub const ACTION_LAUNCH_APP: &str = "launch_app";
 pub const ACTION_OPEN_FILE: &str = "open_file";
 pub const ACTION_COPY: &str = "copy";

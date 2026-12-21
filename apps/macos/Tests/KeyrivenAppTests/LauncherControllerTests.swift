@@ -48,9 +48,8 @@ final class LauncherControllerTests: XCTestCase {
         return url.path
     }
 
-    private func makeController(fake: FakeFileSearch, temp: URL) throws -> LauncherController {
-        let core = try KeyrivenCore(usagePath: temp.appendingPathComponent("usage.json").path)
-        let apps = [
+    private func defaultApps() -> [NativeApp] {
+        [
             NativeApp(
                 id: "com.example.alpha",
                 name: "Alpha",
@@ -76,7 +75,15 @@ final class LauncherControllerTests: XCTestCase {
                 launchTarget: "/System/Applications/Calculator.app"
             ),
         ]
-        return LauncherController(core: core, apps: apps, fileSearch: fake)
+    }
+
+    private func makeController(
+        fake: FakeFileSearch,
+        temp: URL,
+        apps: [NativeApp]? = nil
+    ) throws -> LauncherController {
+        let core = try KeyrivenCore(usagePath: temp.appendingPathComponent("usage.json").path)
+        return LauncherController(core: core, apps: apps ?? defaultApps(), fileSearch: fake)
     }
 
     @discardableResult
@@ -216,6 +223,157 @@ final class LauncherControllerTests: XCTestCase {
         XCTAssertGreaterThan(fake.cancelCount, cancelsBeforeClose)
         fake.complete(2, with: [replacement])
         XCTAssertTrue(controller.currentResultIDs.isEmpty)
+    }
+
+    func testSearchingKeyReturnOpensMonitorViaRustResultAndCallback() throws {
+        XCTAssertTrue(Thread.isMainThread)
+        let temp = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let controller = try makeController(fake: FakeFileSearch(), temp: temp)
+        defer {
+            controller.shutdown()
+            controller.hidePalette()
+            controller.paletteWindow.orderOut(nil)
+        }
+        var monitorOpenCount = 0
+        var openedPaths: [String] = []
+        controller.onOpenMonitor = { monitorOpenCount += 1 }
+        controller.openPath = { path in
+            openedPaths.append(path)
+            return true
+        }
+        showPalette(controller)
+        try insert("key", into: controller)
+        XCTAssertTrue(pump(until: {
+            controller.selectedResultID == NativeApp.monitorCommandResultID
+        }))
+        let result = try XCTUnwrap(controller.currentResults.first)
+        XCTAssertEqual(result.id, NativeApp.monitorCommandResultID)
+        XCTAssertEqual(result.value, NativeApp.monitorCommandID)
+        XCTAssertEqual(result.title, "Keyriven Monitor")
+        XCTAssertTrue(controller.footerHintText.contains("Open monitor"))
+
+        let returnKey = try keyEvent(36, characters: "\r", window: controller.paletteWindow)
+        XCTAssertNil(controller.handleLocalKeyDown(returnKey))
+        XCTAssertEqual(monitorOpenCount, 1)
+        XCTAssertTrue(openedPaths.isEmpty, "Monitor command must not fall through to opening a path")
+        XCTAssertFalse(controller.isVisible)
+        XCTAssertEqual(controller.searchField.stringValue, "")
+        XCTAssertTrue(controller.currentResultIDs.isEmpty)
+    }
+
+    func testEmptyLauncherShowsMonitorSecondBeforeCatalogAndClickOpensDashboard() throws {
+        XCTAssertTrue(Thread.isMainThread)
+        let temp = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let controller = try makeController(fake: FakeFileSearch(), temp: temp, apps: [])
+        defer {
+            controller.shutdown()
+            controller.hidePalette()
+            controller.paletteWindow.orderOut(nil)
+        }
+        var monitorOpenCount = 0
+        var openedPaths: [String] = []
+        controller.onOpenMonitor = { monitorOpenCount += 1 }
+        controller.openPath = { path in
+            openedPaths.append(path)
+            return true
+        }
+        showPalette(controller)
+        XCTAssertEqual(controller.currentResults.map(\.title), ["Applications", "Keyriven Monitor"])
+        XCTAssertEqual(controller.currentResultIDs[0], NativeApp.applicationsCommandResultID)
+        XCTAssertEqual(controller.currentResultIDs[1], NativeApp.monitorCommandResultID)
+        XCTAssertEqual(controller.currentResults.filter(\.isMonitorCommand).count, 1)
+        XCTAssertTrue(controller.currentResults.allSatisfy(\.actionable))
+
+        // Catalog arrival replaces only the fallback while keeping Monitor second.
+        controller.setApps(defaultApps())
+        XCTAssertEqual(controller.currentResults.count, 4)
+        XCTAssertEqual(controller.currentResults[0].title, "Alpha")
+        XCTAssertEqual(controller.currentResultIDs[1], NativeApp.monitorCommandResultID)
+        XCTAssertEqual(controller.currentResults.filter(\.isMonitorCommand).count, 1)
+        XCTAssertFalse(controller.currentResultIDs.contains(NativeApp.applicationsCommandResultID))
+
+        let monitorRow = try XCTUnwrap(controller.resultRowsForTesting.first { row in
+            row.result?.isMonitorCommand == true
+        })
+        let mouseUp = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: controller.paletteWindow.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 0
+        ))
+        monitorRow.mouseUp(with: mouseUp)
+        XCTAssertEqual(monitorOpenCount, 1)
+        XCTAssertTrue(openedPaths.isEmpty)
+        XCTAssertFalse(controller.isVisible)
+    }
+
+    func testTypingRestoresNormalRankingWithoutPinningAndClearingRestoresMonitorSecond() throws {
+        XCTAssertTrue(Thread.isMainThread)
+        let temp = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let controller = try makeController(fake: FakeFileSearch(), temp: temp)
+        defer {
+            controller.shutdown()
+            controller.hidePalette()
+            controller.paletteWindow.orderOut(nil)
+        }
+        showPalette(controller)
+        XCTAssertEqual(controller.currentResults[0].title, "Alpha")
+        XCTAssertEqual(controller.currentResults[1].title, "Keyriven Monitor")
+        XCTAssertEqual(controller.currentResults.filter(\.isMonitorCommand).count, 1)
+
+        // Typed query uses ordinary Rust ranking: Monitor matches "key" at row 0.
+        try insert("key", into: controller)
+        XCTAssertTrue(pump(until: { controller.currentResultIDs.first == NativeApp.monitorCommandResultID }))
+        XCTAssertEqual(controller.currentResultIDs, [NativeApp.monitorCommandResultID])
+        XCTAssertEqual(controller.selectedIndexForTesting, 0)
+
+        try deleteBackward(in: controller)
+        try deleteBackward(in: controller)
+        try deleteBackward(in: controller)
+        XCTAssertTrue(pump(until: { controller.searchField.stringValue.isEmpty }))
+        XCTAssertTrue(pump(until: {
+            controller.currentResults.count >= 2
+                && controller.currentResults[1].isMonitorCommand
+        }))
+        XCTAssertEqual(controller.currentResults[0].title, "Alpha")
+        XCTAssertEqual(controller.currentResults[1].title, "Keyriven Monitor")
+        XCTAssertEqual(controller.currentResults.filter(\.isMonitorCommand).count, 1)
+    }
+
+    func testOrdinaryAppLaunchIsPreservedAndNotInterceptedAsMonitor() throws {
+        XCTAssertTrue(Thread.isMainThread)
+        let temp = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let controller = try makeController(fake: FakeFileSearch(), temp: temp)
+        defer {
+            controller.shutdown()
+            controller.hidePalette()
+            controller.paletteWindow.orderOut(nil)
+        }
+        var monitorOpenCount = 0
+        var openedPaths: [String] = []
+        controller.onOpenMonitor = { monitorOpenCount += 1 }
+        controller.openPath = { path in
+            openedPaths.append(path)
+            return true
+        }
+        showPalette(controller)
+        try insert("alpha", into: controller)
+        XCTAssertTrue(pump(until: { controller.selectedResultID == "app:com.example.alpha" }))
+        XCTAssertTrue(controller.footerHintText.contains("Open app"))
+        let returnKey = try keyEvent(36, characters: "\r", window: controller.paletteWindow)
+        XCTAssertNil(controller.handleLocalKeyDown(returnKey))
+        XCTAssertEqual(openedPaths, ["/Applications/Alpha.app"])
+        XCTAssertEqual(monitorOpenCount, 0)
+        XCTAssertFalse(controller.isVisible)
     }
 
     func testRepeatedToggleAndFocusRetainsSinglePalette() throws {

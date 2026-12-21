@@ -156,8 +156,11 @@ When enabled, a gauge icon appears in the macOS menu bar (it switches to a
 warning triangle if an opt-in alert is active). Left-click toggles the
 dashboard; right-click shows host statuses, **Refresh Now** (⌘R) and **Quit**.
 
-- **Launcher command**: open the Keyriven palette and type `monitor`, or choose
-  **Keyriven Monitor** — the built-in command opens the dashboard.
+- **Launcher command**: on an empty launcher **Keyriven Monitor** is pinned
+  exactly once as the second actionable row (a fallback **Applications** folder
+  row is first if the app catalog is still loading), and typing `key` or
+  `monitor` matches it through normal ranking. Press Enter or click the row to
+  open the dashboard; the search field footer shows **Open monitor**.
 - **CLI / launcher shortcut**: `Keyriven --monitor` or `Keyriven monitor`
   launches straight into the dashboard; if Keyriven is already running it
   brings the dashboard forward.

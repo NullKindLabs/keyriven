@@ -23,8 +23,10 @@ The standalone `ports.yml` workflow also runs native ports checks on every PR
 and manual dispatch with read-only `contents` permission:
 
 - `macos` (`macos-15`): runs the hosted SwiftPM tests (including
-  `KeyrivenAppTests` exercising the real AppKit palette/field editor, async
-  search cancellation and `NSMetadataQuery` lifecycle) and builds the
+  `KeyrivenAppTests` exercising the real AppKit palette/field editor, Monitor
+  activation/empty-launcher pinning, hotkey occupancy/conflict preservation,
+  Settings recorder/persistence/display refresh, async search cancellation and
+  `NSMetadataQuery` lifecycle) and builds the
   universal arm64 + x86_64 `Keyriven.app` with `scripts/macos-build.sh`,
   producing both the unsigned zip and a read-only drag-install DMG
   (`Keyriven-<version>-macos-universal-unsigned.dmg` with `Keyriven.app` plus
@@ -57,19 +59,31 @@ release is a separate, explicit maintainer upload step using new asset names
 
 Pushing a version tag such as `v0.1.0-alpha.4` runs `release.yml`:
 
-1. Build and verify the same Linux packages as CI, and build/verify the
-   unsigned macOS universal zip + DMG on `macos-15` (Swift bridge tests,
-   packaged zip smoke, read-only DMG mount/app-identity/signature/packaged
-   smoke).
-2. If the workflow is publishing, verify checksums and create the GitHub
-   Release with the `.deb`, AppImage, `SHA256SUMS`, unsigned macOS zip and
-   unsigned macOS DMG (plus their `.sha256` sidecars) using the built-in
+1. Build and verify all three platforms in parallel after `meta` using the
+   same ref and prerelease version:
+   - Linux packages via `package.yml` (`.deb` + AppImage + `SHA256SUMS`);
+   - unsigned macOS universal zip + DMG on `macos-15` (Swift bridge/AppKit
+     tests, packaged zip smoke, read-only DMG mount/app-identity/signature/
+     packaged smoke);
+   - unsigned Windows x64 zip on `windows-2022` using `scripts/windows-build.ps1`
+     with `VERSION` from the tag metadata, `scripts/windows-smoke.ps1`, and an
+     explicit verification that the versioned zip contains `Keyriven.exe` and
+     `keyriven_core.dll` and matches its `.sha256` sidecar.
+   All build jobs are read-only (`contents: read`, no persisted checkout
+   credentials).
+2. If the workflow is publishing (tag push only), the publish job is gated on
+   `meta`, Linux packages, macOS and Windows. It downloads all three artifact
+   sets, verifies `SHA256SUMS`, every `.sha256` sidecar and the expected
+   versioned asset names for all platforms, then creates the GitHub Release
+   with the `.deb`, AppImage, `SHA256SUMS`, unsigned macOS zip and DMG, unsigned
+   Windows zip (plus their `.sha256` sidecars) using the built-in
    `GITHUB_TOKEN`. Only the publish job has `contents: write`. An existing
    release is never overwritten; the publish job fails if the release already
    exists.
-3. Tags containing `-` (for example `v0.1.0-alpha.4`) are marked prerelease.
+3. Tags containing `-` (for example `v0.1.0-alpha.5`) are marked prerelease.
 4. macOS artifacts remain ad-hoc signed only (no Developer ID, no
-   notarization); no Apple credentials or repository secrets are used.
+   notarization) and Windows artifacts unsigned; no Apple/Windows credentials
+   or repository secrets are used.
 
 No repository secrets are needed. Manual `workflow_dispatch` runs are always
 build-only, even when dispatched on a tag. Debian control versions replace `-`

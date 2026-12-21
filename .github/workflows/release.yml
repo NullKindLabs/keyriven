@@ -116,9 +116,93 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  windows:
+    name: Build and verify Windows app (zip)
+    needs: meta
+    runs-on: windows-2022
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Set up .NET SDK from global.json
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: apps/windows/global.json
+
+      - name: Build Rust core DLL, test bridges, publish WPF app and zip
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          CARGO_BUILD_JOBS: "1"
+        run: ./scripts/windows-build.ps1
+
+      - name: Smoke test extracted Windows zip
+        shell: pwsh
+        run: ./scripts/windows-smoke.ps1
+
+      - name: Verify versioned Windows zip, executable, core DLL and checksum
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dist = "dist/ports/windows"
+          $expectedName = "Keyriven-$($env:VERSION)-windows-x64-unsigned.zip"
+          $zip = Join-Path $dist $expectedName
+          $sidecar = "$zip.sha256"
+          if (-not (Test-Path -LiteralPath $zip)) { throw "Missing Windows release zip: $zip" }
+          if (-not (Test-Path -LiteralPath $sidecar)) { throw "Missing Windows checksum: $sidecar" }
+          $sidecarText = (Get-Content -Raw -LiteralPath $sidecar).Trim()
+          $expectedHash = ($sidecarText -split '\s+')[0].ToLowerInvariant()
+          $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+          if ($sidecarText -notmatch [regex]::Escape($expectedName)) {
+            throw "Checksum sidecar does not reference $expectedName"
+          }
+          if ($expectedHash -ne $actualHash) {
+            throw "SHA256 mismatch: expected $expectedHash got $actualHash"
+          }
+          $verify = Join-Path ([System.IO.Path]::GetTempPath()) ("keyriven-win-verify-" + [Guid]::NewGuid().ToString("N"))
+          try {
+            New-Item -ItemType Directory -Force -Path $verify | Out-Null
+            Expand-Archive -LiteralPath $zip -DestinationPath $verify
+            foreach ($entry in @("Keyriven.exe", "keyriven_core.dll", "README.txt", "LICENSE.txt")) {
+              if (-not (Test-Path -LiteralPath (Join-Path $verify $entry))) {
+                throw "Windows zip missing $entry"
+              }
+            }
+            if ((Get-Item -LiteralPath (Join-Path $verify "Keyriven.exe")).Length -le 0) {
+              throw "Keyriven.exe is empty"
+            }
+          } finally {
+            if (Test-Path -LiteralPath $verify) {
+              Remove-Item -Recurse -Force -LiteralPath $verify
+            }
+          }
+          Write-Host "Verified $expectedName SHA256 $actualHash (Keyriven.exe + keyriven_core.dll)"
+
+      - name: Upload unsigned Windows zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: keyriven-windows
+          path: |
+            dist/ports/windows/Keyriven-*-windows-x64-unsigned.zip
+            dist/ports/windows/Keyriven-*-windows-x64-unsigned.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+
   publish:
     name: Publish GitHub Release
-    needs: [meta, packages, macos]
+    needs: [meta, packages, macos, windows]
     if: needs.meta.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -137,13 +221,35 @@ jobs:
           name: keyriven-macos
           path: dist
 
+      - name: Download built Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: keyriven-windows
+          path: dist
+
       - name: Verify checksums and prepare assets
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
           cd dist
           sha256sum -c SHA256SUMS
           for sidecar in *.sha256; do
             [ -f "$sidecar" ] || continue
             sha256sum -c "$sidecar"
+          done
+          for asset in \
+            "keyriven_${VERSION}_amd64.deb" \
+            "keyriven-${VERSION}-x86_64.AppImage" \
+            "Keyriven-${VERSION}-macos-universal-unsigned.zip" \
+            "Keyriven-${VERSION}-macos-universal-unsigned.zip.sha256" \
+            "Keyriven-${VERSION}-macos-universal-unsigned.dmg" \
+            "Keyriven-${VERSION}-macos-universal-unsigned.dmg.sha256" \
+            "Keyriven-${VERSION}-windows-x64-unsigned.zip" \
+            "Keyriven-${VERSION}-windows-x64-unsigned.zip.sha256"; do
+            if [ ! -f "$asset" ]; then
+              echo "error: missing release asset: $asset" >&2
+              exit 1
+            fi
           done
           chmod +x ./*.AppImage
           ls -l

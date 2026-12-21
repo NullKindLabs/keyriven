@@ -13,6 +13,8 @@ struct NativeApp: Codable, Equatable {
 
     /// Built-in launcher command that opens the optional Monitor dashboard.
     static let monitorCommandID = "io.github.prakhar-1005.keyriven.monitor-command"
+    /// Core result ids are namespaced as `app:<catalog id>` by the Rust bridge.
+    static let monitorCommandResultID = "app:\(monitorCommandID)"
     static let monitorCommandIconRef = "symbol:waveform.path.ecg"
 
     static var monitorCommand: NativeApp {
@@ -26,6 +28,21 @@ struct NativeApp: Codable, Equatable {
         )
     }
 
+    /// Meaningful first row shown before installed apps finish loading.
+    static let applicationsCommandID = "io.github.prakhar-1005.keyriven.applications-command"
+    static let applicationsCommandResultID = "app:\(applicationsCommandID)"
+
+    static var applicationsCommand: NativeApp {
+        NativeApp(
+            id: applicationsCommandID,
+            name: "Applications",
+            subtitle: "Folder · Installed applications",
+            keywords: ["applications", "apps", "programs", "folder", "folders"],
+            iconRef: "/Applications",
+            launchTarget: "/Applications"
+        )
+    }
+
     var coreApp: CoreApp {
         CoreApp(
             id: id,
@@ -35,6 +52,14 @@ struct NativeApp: Codable, Equatable {
             iconRef: iconRef,
             launchTarget: launchTarget
         )
+    }
+}
+
+extension CoreResult {
+    /// Identify the built-in Monitor command by its core result id (never by
+    /// display title) so ordinary apps keep normal launch behavior.
+    var isMonitorCommand: Bool {
+        kind == CoreResultKind.app.rawValue && id == NativeApp.monitorCommandResultID
     }
 }
 

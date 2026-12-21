@@ -117,17 +117,29 @@ result while native file candidates are still loading.
   `Local\Keyriven.Ports.SingleInstance` + `Local\Keyriven.Ports.Toggle` named
   objects; a second launch signals the resident instance and exits.
 - **Global hotkey toggle without stealing**:
-  - macOS defaults to `⌥Space`, then tries `⌃Space`, `⇧⌘Space`, `⌥⇧Space`,
-    `⌃⌥Space`. **`⌘Space` is never an automatic candidate, even as a
-    fallback**, so Keyriven cannot fight Spotlight for it. Before registering
-    it consults enabled symbolic hotkeys via `CopySymbolicHotKeys` with a
-    `com.apple.symbolichotkeys` plist fallback (Spotlight/Finder search/input
-    sources/etc. — parsing `[characterCode, virtualKeyCode, modifierFlags]`),
-    normalizes NSEvent flags to Carbon masks, and skips occupied chords. It
-    then calls `RegisterEventHotKey`; failure falls through to the next chord.
-    No event taps or low-level hooks are used. If symbolic hotkeys cannot be
+  - macOS defaults to `⌃Space` (Control+Space), then tries `⌥Space`,
+    `⇧⌘Space`, `⌥⇧Space`, `⌃⌥Space`. **`⌘Space` is never an automatic
+    candidate, even as a fallback**, so Keyriven cannot fight Spotlight for
+    it. Before registering it consults enabled symbolic hotkeys via
+    `CopySymbolicHotKeys`, merges enabled `com.apple.symbolichotkeys` entries
+    (Spotlight/Finder search/input sources/etc. — parsing `[characterCode,
+    virtualKeyCode, modifierFlags]`), normalizes NSEvent flags to Carbon
+    masks, and skips occupied chords. Reading both sources means input-source
+    shortcuts are honored even when the live Carbon list is partial. It then
+    calls `RegisterEventHotKey`; failure falls through to the next chord. No
+    event taps or low-level hooks are used. If neither occupancy source can be
     read, `⌘Space` is conservatively reserved. Presses are gated by key
     release so Carbon auto-repeat cannot flicker the palette.
+  - macOS **Settings** are accessible from both the app menu bar (`Keyriven` →
+    `Settings…`, `⌘,`) and the menu-bar status menu. The native shortcut
+    recorder captures a chord with at least one modifier, persists the choice
+    in `UserDefaults` (`KeyrivenHotkey`), and offers **Reset to Default**.
+    Updating registers the new chord before releasing the old one; an occupied
+    or system-reserved chord reports a conflict, keeps the prior registration
+    active, and does not overwrite the stored choice. Footer badge, menu-bar
+    tooltip/status title and Settings display update immediately on success.
+    Explicitly recorded `⌘Space` still yields when Spotlight or another owner
+    occupies it.
   - Windows never registers `Win+Space` or any `Win` chord (reserved for the
     input-language switcher), and avoids `Alt+Space` (window system menu). It
     tries `Ctrl+Space`, `Ctrl+Shift+Space`, `Ctrl+Alt+Space`,
@@ -137,11 +149,12 @@ result while native file candidates are still loading.
   - The active chord (or `No shortcut` when every candidate is occupied) is
     always visible in the footer badge and in the macOS menu-bar status menu.
   - Optional override: `KEYRIVEN_HOTKEY=option+space` (modifiers joined with
-    `+`, key `space`; supported modifiers `cmd`/`command`, `opt`/`option`/`alt`,
-    `ctrl`/`control`, `shift`). It is tried first, still respecting occupancy;
-    Win chords are never registered on Windows. On macOS,
-    `KEYRIVEN_HOTKEY=cmd+space` is the only way to request `⌘Space`, and it is
-    still skipped when Spotlight (or another occupied chord) owns it.
+    `+` followed by a key token such as `space` or `k`; supported modifiers
+    `cmd`/`command`, `opt`/`option`/`alt`, `ctrl`/`control`, `shift`). It is
+    tried before a persisted Settings choice, still respecting occupancy; Win
+    chords are never registered on Windows. On macOS, `KEYRIVEN_HOTKEY=cmd+space`
+    or an explicit Settings recording is the only way to request `⌘Space`, and
+    it is still skipped when Spotlight (or another occupied chord) owns it.
 - **Immediate focus, active-display centering**: both palettes are borderless,
   floating, fixed-size and centered on the display containing the mouse
   pointer using that monitor's work area. macOS activates with
@@ -207,6 +220,15 @@ Single-character file queries are intentionally skipped (native returns
 | `/ name` | Files only. On macOS uses Spotlight; on Windows uses the cached local index. `filesReady=false` shows “Searching files…”. |
 | `>`, `@`, `?` | Non-actionable hint rows; nothing is executed or sent. Shell is disabled by policy; MCP/AI are reserved for future shared-core integration. |
 
+On an empty launcher (open or after clearing), the built-in **Keyriven
+Monitor** command appears exactly once as the second actionable row. If the
+native app catalog is still empty before background discovery finishes, the
+first row is a meaningful fallback **Applications** folder command targeting
+`/Applications`; as soon as apps arrive the fallback is replaced by ranked
+apps while Monitor stays second. Typing uses normal Rust ranking with no
+pinning, and Enter or clicking the Monitor row opens the built-in dashboard
+without attempting a filesystem launch.
+
 ### Frecency and privacy
 
 `UsageStore` (Rust `ports/usage.rs`) persists only 128-bit FNV-1a keys
@@ -215,9 +237,10 @@ Single-character file queries are intentionally skipped (native returns
 targets never appear in that file. Boost is deterministic in `now`:
 `min(uses,10)*4` plus recency buckets (≤1 h +10, ≤1 day +7, ≤7 days +4, ≤30
 days +1), capped at 50. File paths are hashed as `file:<absolute path>`, apps
-as `app:<launch target>`. Usage is recorded only after a native open succeeds
-(file/app); queries are never stored. App/file caches contain only names/paths
-needed to render and index; nothing is uploaded.
+as `app:<launch target>` (built-in commands without a launch target use their
+catalog id). Usage is recorded only after a native open succeeds
+(file/app/Monitor dashboard); queries are never stored. App/file caches contain
+only names/paths needed to render and index; nothing is uploaded.
 
 ## UI specification
 
@@ -237,8 +260,8 @@ The native palettes share one visual system aligned with the redesign brief:
   no hover highlight, no competing selection states. Hover/disabled rows never
   mimic controls. Rows are real clickable/accessible targets.
 - Minimal contextual footer: navigation/action/escape hints change with the
-  selected row (`Open app`, `Open file`, `Copy result`), and a lavender badge
-  always shows the active global shortcut.
+  selected row (`Open app`, `Open file`, `Copy result`, `Open monitor`), and a
+  lavender badge always shows the active global shortcut.
 - Native fonts: macOS system SF font + monospaced digits; Windows Segoe UI +
   Consolas badge. High-DPI aware on both (Retina AppKit, WPF PerMonitorV2
   manifest). Appearance follows macOS effective appearance (light/dark,
@@ -299,9 +322,13 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
 `macos-build.sh` builds the Rust static library for both architectures, lipos
 them, runs all SwiftPM tests on macOS — `KeyrivenBridgeTests` against the real
-core plus `KeyrivenAppTests` (hosted AppKit palette/controller typing, async
-file-search cancellation, real `NSMetadataQuery` lifecycle, hotkey conflicts,
-key-repeat gating, and single-instance locking) — builds a universal
+core (including the app-prefixed Monitor result/usage identity) plus
+`KeyrivenAppTests` (hosted AppKit palette/controller typing, empty-launcher
+Monitor pinning, keyboard/mouse Monitor activation callback, ordinary app
+launch preservation, async file-search cancellation, real `NSMetadataQuery`
+lifecycle, hotkey planning/conflict preservation, Settings recorder,
+persistence/reset/display refresh, key-repeat gating, and single-instance
+locking) — builds a universal
 `Keyriven.app` via SwiftPM, ad-hoc signs it, and writes both the existing zip
 and a read-only drag-install DMG:
 
@@ -342,11 +369,14 @@ the Rust core (`otool -L` must not mention `keyriven_core`), then runs
 the JSON with `plutil`. `--smoke` verifies the bundle identifier, core version
 marker, calculator, blocked shell hint, ranking, pending file routing, indexed
 file ranking, real installed app discovery, real-app ranking/frecency
-round-trip, app cache round-trip, Option+Space default/no-Cmd+Space fallback,
-Spotlight candidate filtering, and single-instance lock/ready handshake.
+round-trip, app cache round-trip, Monitor command result/empty-query second
+row, Control+Space default with Option+Space fallback/no-Cmd+Space automatic
+candidate, Spotlight candidate filtering, and single-instance lock/ready
+handshake.
 
 Data written by the app: `~/Library/Application Support/Keyriven/usage.json`,
-`apps-cache.json`, `instance.lock`.
+`apps-cache.json`, `instance.lock`, and the chosen global shortcut token in
+`UserDefaults` (`KeyrivenHotkey` in the app bundle preference domain).
 
 ### Windows (native Windows x64 + Rust + .NET SDK 8.0.428)
 
@@ -476,12 +506,17 @@ These steps must be performed on real Mac and Windows hardware. They have
    icon or hotkey.
 3. Hotkey visibility/occupancy:
    - macOS with Spotlight enabled: footer and menu-bar status menu must show a
-     free chord (normally `⌥Space`), never `⌘Space`. Press it to toggle and
-     hold it briefly to confirm auto-repeat does not flicker the palette.
-     Disabling Spotlight is not required; if you deliberately want `⌘Space` on
-     a personal Mac, disable Spotlight’s shortcut first and launch with the
-     explicit `KEYRIVEN_HOTKEY=cmd+space` override. Do not change shortcuts on
-     shared machines.
+     free chord (normally `⌃Space`, or `⌥Space` when Control+Space is occupied
+     by an input-source/system shortcut or another app), never an automatic
+     `⌘Space`. Press it to toggle and hold it briefly to confirm auto-repeat
+     does not flicker the palette. Disabling Spotlight is not required; if you
+     deliberately want `⌘Space` on a personal Mac, disable Spotlight’s shortcut
+     first and launch with the explicit `KEYRIVEN_HOTKEY=cmd+space` override or
+     record it in Settings. Do not change shortcuts on shared machines. Open
+     Settings via the app menu (`⌘,`) and status menu, record a new chord, test
+     Reset to Default, and verify a conflicting chord (for example Spotlight’s
+     `⌘Space`) reports an error while keeping the previous working shortcut
+     visible in the footer and status menu.
    - Windows: footer must never show `Win+Space`; normally `Ctrl+Space`. Hold
      another app with a registered `Ctrl+Space` hotkey and relaunch to observe
      fallback to `Ctrl+Shift+Space` / `Ctrl+Alt+Space` / `Ctrl+Alt+Shift+Space`
@@ -547,24 +582,23 @@ is warm:
 
 This repository was prepared on a Linux host. The following checks were run
 locally with isolated tooling outside the repository (no sudo, no global
-installs, `CARGO_BUILD_JOBS=1`), and nothing was pushed:
+installs, `CARGO_BUILD_JOBS=1`):
 
-- `./scripts/ports-core-check.sh` passed: header copies match, `cargo fmt
-  --check`, strict Clippy (`--all-targets --locked -- -D warnings`), and all
-  Rust tests — 66 library unit tests (including 15 new `ports` tests), 6
-  feature integration tests, 4 MCP fixture tests and 6 protocol tests (82
-  total), plus release library build (`rlib` + `staticlib` + `cdylib`). The
-  base `keyriven-engine` release binary built and answered the calculator /
-  AI-rejection JSON Lines requests correctly.
-- `cargo check --lib --locked` succeeded cleanly for `x86_64-pc-windows-msvc`,
-  `x86_64-apple-darwin` and `aarch64-apple-darwin` (compile check only; no
-  cross-linker available locally).
-- `KeyrivenBridgeTests` on Linux with Swift 6.0.3 linked the locally built
-  `libkeyriven_core.so`: 4 tests passed, exercising real FFI calls for
-  calculator, hints, ranking, frecency, Spotlight-batch file routing, indexed
-  files and hashed usage privacy. `swiftc -parse` passed for all macOS Swift
-  sources; the Foundation-only `AppCatalog.swift` and `Smoke.swift` were
-  type-checked on Linux.
+- `cargo fmt --check`, strict Clippy (`--all-targets --locked -- -D warnings`)
+  and `cargo test --locked` passed: 67 library unit tests (including the new
+  Monitor command prefix/pin/usage regression), 6 feature integration tests,
+  4 MCP fixture tests, 19 monitor tests and 6 protocol tests (102 total). The
+  shared core release library also builds in `rlib` + `staticlib` + `cdylib`
+  forms.
+- `swift test` on Linux with Swift 6.0.3 linked the locally built
+  `libkeyriven_core.so`: 32 tests passed — 5 `KeyrivenBridgeTests` (including
+  real C ABI Monitor command result ID/value and usage identity) and 27
+  `KeyrivenMonitorKitTests`. `swiftc -parse` passed for all macOS Swift
+  sources, including the new Settings/AppKit tests; hosted `macos-15` CI runs
+  the AppKit tests against the real Rust static library.
+- All workflow YAML files parse locally, including the updated three-platform
+  release pipeline (`meta` → Linux packages + macOS + Windows → tag-only
+  publish).
 - `Keyriven.Core.Tests` (xUnit, SDK 8.0.428) on Linux with
   `KEYRIVEN_CORE_LIBRARY` pointing at the locally built shared library: 5
   tests passed, exercising real P/Invoke for the same core paths plus disposed
@@ -574,20 +608,12 @@ installs, `CARGO_BUILD_JOBS=1`), and nothing was pushed:
   publish -r win-x64 --self-contained -p:PublishSingleFile=true` also
   completed and produced `Keyriven.exe`; neither was executed locally (no
   Windows runtime here).
-- Runner-retarget follow-up for the `macos-15` job: the workflow YAML parsed
-  successfully, `bash -n` passed for `scripts/macos-build.sh` and
-  `scripts/macos-smoke.sh`, and a repository-wide search confirms no active
-  `macos-14` runner references remain (remaining mentions are retirement
-  notes). Tool requirements were audited against the standard macOS layout
-  (Xcode SwiftPM, Rust targets, and
-  `/usr/bin/{ditto,plutil,codesign,lipo,otool,shasum}`); the retargeted job
-  itself has not run yet because nothing was pushed.
 - Not validated locally: AppKit type-checking/runtime (no macOS SDK), WPF
   runtime behaviour, interactive UI flows, actual hotkey/Spotlight/icon/
   clipboard/tray behaviour, latency or memory numbers. Native hosted CI jobs
-  in `ports.yml` (including the retargeted `macos-15` macOS job) cover the
-  native builds and packaged `--smoke` checks once pushed, but interactive
-  behaviour still requires the hardware runbook above.
+  in `ports.yml` and `release.yml` cover the native builds and packaged
+  `--smoke` checks, but interactive behaviour still requires the hardware
+  runbook above.
 
 ## Limitations (first usable ports)
 
@@ -618,9 +644,11 @@ installs, `CARGO_BUILD_JOBS=1`), and nothing was pushed:
 - **macOS apps** skip nested helper bundles inside `.app` packages and depths
   greater than 4; apps without readable `Info.plist` names are skipped.
   Localized `InfoPlist.strings` names are not resolved.
-- **Preferences**: no settings UI; appearance follows OS light/dark (macOS
-  effective appearance, Windows registry theme read on show/system change).
-  Hotkey override is environment-only.
+- **Preferences**: macOS Settings supports global-shortcut recording, reset,
+  persistence and conflict handling; Windows has no settings UI. Appearance
+  follows OS light/dark (macOS effective appearance, Windows registry theme
+  read on show/system change). Environment override remains available on both
+  platforms.
 - **Tooling**: Windows CI runs only `cargo test --lib ports`; the existing
   Unix-only engine tests remain in the Linux `core` job. The SwiftPM executable
   target exists only on macOS (Linux builds just the bridge + tests).

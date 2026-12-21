@@ -18,6 +18,10 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
     /// Invoked when the built-in "Keyriven Monitor" launcher command is chosen.
     var onOpenMonitor: (() -> Void)?
 
+    /// Native open seam used by activation; tests can replace it to observe
+    /// ordinary app/file launches without invoking NSWorkspace.
+    var openPath: (String) -> Bool = { SystemIntegration.open(path: $0) }
+
     private var apps: [NativeApp] = []
     private var results: [CoreResult] = []
     private var selectedIndex = 0
@@ -295,6 +299,18 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
         results.map(\.id)
     }
 
+    var currentResults: [CoreResult] {
+        results
+    }
+
+    var resultRowsForTesting: [ResultRowView] {
+        rowViews
+    }
+
+    var footerHintText: String {
+        footerHintLabel.attributedStringValue.string
+    }
+
     var selectedIndexForTesting: Int {
         selectedIndex
     }
@@ -304,7 +320,12 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
     }
 
     static func catalogWithMonitorCommand(_ apps: [NativeApp]) -> [NativeApp] {
-        var catalog = apps.filter { $0.id != NativeApp.monitorCommandID }
+        var catalog = apps.filter {
+            $0.id != NativeApp.monitorCommandID && $0.id != NativeApp.applicationsCommandID
+        }
+        if catalog.isEmpty {
+            catalog.append(.applicationsCommand)
+        }
         catalog.append(.monitorCommand)
         return catalog
     }
@@ -641,15 +662,19 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
             add("↑↓", "Navigate")
         }
         if let current = current, current.actionable {
-            switch current.resultAction {
-            case .launchApp:
-                add("↵", "Open app")
-            case .openFile:
-                add("↵", "Open file")
-            case .copy:
-                add("↵", "Copy result")
-            case .none:
-                break
+            if current.isMonitorCommand {
+                add("↵", "Open monitor")
+            } else {
+                switch current.resultAction {
+                case .launchApp:
+                    add("↵", "Open app")
+                case .openFile:
+                    add("↵", "Open file")
+                case .copy:
+                    add("↵", "Copy result")
+                case .none:
+                    break
+                }
             }
         }
         add("esc", "Close")
@@ -685,14 +710,18 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
     }
 
     private func activate(result: CoreResult) {
-        if result.id == NativeApp.monitorCommandID {
+        if result.isMonitorCommand {
+            let opened = onOpenMonitor != nil
             onOpenMonitor?()
+            if opened {
+                core.recordUse(for: result)
+            }
             hidePalette()
             return
         }
         switch result.resultAction {
         case .launchApp, .openFile:
-            if SystemIntegration.open(path: result.value) {
+            if openPath(result.value) {
                 core.recordUse(for: result)
                 hidePalette()
             } else {
