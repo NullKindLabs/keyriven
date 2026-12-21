@@ -1,7 +1,8 @@
 # CI and releases
 
-CI runs on every pull request and push to `main` with read-only `contents`
-permission. It checks both standalone Rust packages:
+CI runs on pull requests and pushes to `main` with read-only `contents`
+permission, skipping the run when the changes are limited to Markdown files
+or `docs/`. It checks both standalone Rust packages:
 
 - `cargo fmt --check` and strict `cargo clippy --all-targets --locked -- -D warnings`
 - locked dependency fetch, then `cargo build`/`cargo test` with
@@ -19,8 +20,9 @@ The package job is a reusable workflow (`package.yml`) shared with releases.
 Pull requests and manual `workflow_dispatch` runs upload artifacts named
 `keyriven-packages` and never publish.
 
-The standalone `ports.yml` workflow also runs native ports checks on every PR
-and manual dispatch with read-only `contents` permission:
+The standalone `ports.yml` workflow also runs native ports checks on pull
+requests (except docs-only changes) and manual dispatch with read-only
+`contents` permission:
 
 - `macos` (`macos-15`): runs the hosted SwiftPM tests (including
   `KeyrivenAppTests` exercising the real AppKit palette/field editor, Monitor
