@@ -77,6 +77,14 @@ public enum Smoke {
                     iconRef: "/System/Applications/Notes.app",
                     launchTarget: "/System/Applications/Notes.app"
                 ),
+                CoreApp(
+                    id: NativeApp.monitorCommandID,
+                    name: "Keyriven Monitor",
+                    subtitle: "Command · Remote host dashboard",
+                    keywords: ["monitor"],
+                    iconRef: NativeApp.monitorCommandIconRef,
+                    launchTarget: ""
+                ),
             ]
             try core.setCatalog(syntheticApps)
 
@@ -106,6 +114,36 @@ public enum Smoke {
                 ranked.results.first?.title == "Calculator"
                     && ranked.results.first?.resultAction == .launchApp,
                 ranked.results.first?.title ?? "no result"
+            )
+
+            let monitorSearch = try core.search(
+                query: "key",
+                files: [],
+                filesReady: true,
+                now: 1_760_000_000
+            )
+            let monitorResult = monitorSearch.results.first
+            check(
+                "core_monitor_command_result",
+                monitorResult?.id == NativeApp.monitorCommandResultID
+                    && monitorResult?.value == NativeApp.monitorCommandID
+                    && monitorResult?.resultAction == .launchApp
+                    && monitorResult?.isMonitorCommand == true,
+                monitorResult?.id ?? "no result"
+            )
+
+            let emptyMonitorSearch = try core.search(
+                query: "",
+                files: [],
+                filesReady: true,
+                now: 1_760_000_000
+            )
+            check(
+                "core_monitor_empty_query_second",
+                emptyMonitorSearch.results.count >= 2
+                    && emptyMonitorSearch.results[1].isMonitorCommand
+                    && emptyMonitorSearch.results.filter(\.isMonitorCommand).count == 1,
+                emptyMonitorSearch.results.map(\.title).joined(separator: ", ")
             )
 
             let pending = try core.search(query: "/report", files: [], filesReady: false, now: 1_760_000_000)
@@ -185,11 +223,13 @@ public enum Smoke {
             )
 
             let defaultHotkey = HotkeyPlanner.defaults.first?.token ?? "none"
+            let fallbackHotkey = HotkeyPlanner.defaults.dropFirst().first?.token ?? "none"
             check(
-                "hotkey_default_option_space",
-                defaultHotkey == "option+space"
+                "hotkey_default_control_space",
+                defaultHotkey == "control+space"
+                    && fallbackHotkey == "option+space"
                     && !HotkeyPlanner.defaults.contains { $0.token == "cmd+space" },
-                "default=\(defaultHotkey)"
+                "default=\(defaultHotkey) fallback=\(fallbackHotkey)"
             )
 
             let predicate = SpotlightSearch.predicate(for: ["report"])

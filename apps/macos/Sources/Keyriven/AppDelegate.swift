@@ -13,6 +13,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var controller: LauncherController?
     private var monitor: MonitorCoordinator?
     private let hotkeyManager = HotkeyManager()
+    private let hotkeyStore = HotkeyPreferenceStore()
+    private var settingsWindowController: SettingsWindowController?
     private let singleInstance = SingleInstance()
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
@@ -80,11 +82,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         buildMainMenu()
         buildStatusItem()
 
-        let binding = hotkeyManager.start { [weak controller] in
-            controller?.toggle()
-        }
-        controller.setShortcut(binding)
-        updateShortcutPresentation(binding)
+        let binding = hotkeyManager.start(
+            onToggle: { [weak controller] in
+                controller?.toggle()
+            },
+            preferred: hotkeyStore.load()
+        )
+        applyActiveShortcut(binding)
         if startInMonitor {
             monitor.showDashboard()
         } else {
@@ -130,6 +134,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         pendingToggleRequest = false
         pendingMonitorRequest = false
         hotkeyManager.stop()
+        settingsWindowController?.close()
+        settingsWindowController = nil
         controller?.shutdown()
         monitor?.shutdown()
         monitor = nil
@@ -175,6 +181,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let appItem = NSMenuItem()
         mainMenu.addItem(appItem)
         let appMenu = NSMenu()
+        appMenu.addItem(Self.makeSettingsMenuItem(target: self))
+        appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(
             withTitle: "Hide Keyriven",
             action: #selector(NSApplication.hide(_:)),
@@ -232,6 +240,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let monitorItem = NSMenuItem(title: "Open Monitor", action: #selector(openMonitorFromMenu(_:)), keyEquivalent: "")
         monitorItem.target = self
         menu.addItem(monitorItem)
+        menu.addItem(Self.makeSettingsMenuItem(target: self))
         menu.addItem(NSMenuItem.separator())
         let quitItem = NSMenuItem(title: "Quit Keyriven", action: #selector(quitFromMenu(_:)), keyEquivalent: "")
         quitItem.target = self
@@ -240,6 +249,23 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         shortcutMenuItem = shortcutItem
         statusMenu = menu
         statusItem = item
+    }
+
+    static func makeSettingsMenuItem(target: AnyObject?) -> NSMenuItem {
+        let item = NSMenuItem(
+            title: "Settings…",
+            action: #selector(AppDelegate.openSettings(_:)),
+            keyEquivalent: ","
+        )
+        item.keyEquivalentModifierMask = [.command]
+        item.target = target
+        item.setAccessibilityLabel("Settings")
+        return item
+    }
+
+    private func applyActiveShortcut(_ binding: HotkeyBinding?) {
+        controller?.setShortcut(binding)
+        updateShortcutPresentation(binding)
     }
 
     private func updateShortcutPresentation(_ binding: HotkeyBinding?) {
@@ -252,6 +278,21 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             statusItem?.button?.toolTip = "Keyriven (no global shortcut)"
             statusItem?.button?.setAccessibilityLabel("Keyriven, no global shortcut")
         }
+    }
+
+    @objc func openSettings(_ sender: Any?) {
+        controller?.hidePalette()
+        if settingsWindowController == nil {
+            let settings = SettingsWindowController(
+                manager: hotkeyManager,
+                store: hotkeyStore,
+                onBindingChanged: { [weak self] binding in
+                    self?.applyActiveShortcut(binding)
+                }
+            )
+            settingsWindowController = settings
+        }
+        settingsWindowController?.present()
     }
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {

@@ -462,6 +462,17 @@ impl LauncherSession {
                 .then_with(|| lower_key(&a.1.name).cmp(&lower_key(&b.1.name)))
                 .then_with(|| a.1.id.cmp(&b.1.id))
         });
+        // Keep the built-in Monitor command visible exactly once as the second
+        // actionable row on an empty launcher. Typed queries use normal ranking
+        // without pinning.
+        if let Some(index) = scored
+            .iter()
+            .position(|(_, app)| app.id == crate::ports::model::MONITOR_COMMAND_ID)
+        {
+            let monitor = scored.remove(index);
+            let insert_at = usize::min(1, scored.len());
+            scored.insert(insert_at, monitor);
+        }
         scored.truncate(limit);
         scored
             .into_iter()
@@ -769,6 +780,67 @@ mod tests {
         let after = session.search(indexed_request);
         assert_eq!(after.results[0].value, "/Users/demo/b/notes.txt");
         assert!(after.results[0].score > after.results[1].score);
+    }
+
+    #[test]
+    fn monitor_command_keeps_prefixed_result_id_and_pins_second_on_empty_query() {
+        let monitor_id = crate::ports::model::MONITOR_COMMAND_ID;
+        let mut session = LauncherSession::new(None);
+        session.set_catalog(vec![
+            app("com.apple.Safari", "Safari", &["browser"]),
+            AppCandidate {
+                id: monitor_id.to_string(),
+                name: "Keyriven Monitor".to_string(),
+                subtitle: "Command · Remote host dashboard".to_string(),
+                keywords: vec!["monitor".to_string()],
+                icon_ref: "symbol:waveform.path.ecg".to_string(),
+                launch_target: String::new(),
+            },
+            app("com.apple.Notes", "Notes", &["memo"]),
+        ]);
+
+        let empty = session.search(request("", vec![], true));
+        assert_eq!(empty.results.len(), 3);
+        assert_eq!(empty.results[1].id, format!("app:{monitor_id}"));
+        assert_eq!(empty.results[1].title, "Keyriven Monitor");
+        assert_eq!(empty.results[1].kind, KIND_APP);
+        assert_eq!(empty.results[1].action, ACTION_LAUNCH_APP);
+        assert_eq!(empty.results[1].value, monitor_id);
+        assert_eq!(
+            empty
+                .results
+                .iter()
+                .filter(|result| result.id == format!("app:{monitor_id}"))
+                .count(),
+            1
+        );
+        assert_ne!(empty.results[0].id, format!("app:{monitor_id}"));
+
+        // A typed query uses normal ranking (no second-row pinning), and the
+        // result still carries its app-prefixed id with the command id as value.
+        let key = session.search(request("key", vec![], true));
+        assert_eq!(key.results.len(), 1);
+        assert_eq!(key.results[0].id, format!("app:{monitor_id}"));
+        assert_eq!(key.results[0].value, monitor_id);
+        assert_eq!(key.results[0].action, ACTION_LAUNCH_APP);
+
+        // Recording usage with result.value matches the app_identifier used by
+        // empty-query boosting, while pinning still keeps Monitor second.
+        session
+            .record_use(KIND_APP, &key.results[0].value, 1_760_000_000)
+            .unwrap();
+        let after_use = session.search(request("", vec![], true));
+        assert_eq!(after_use.results[1].id, format!("app:{monitor_id}"));
+        let monitor_result = &after_use.results[1];
+        assert!(monitor_result.score > 0);
+        assert_eq!(
+            after_use
+                .results
+                .iter()
+                .filter(|result| result.id == format!("app:{monitor_id}"))
+                .count(),
+            1
+        );
     }
 
     #[test]

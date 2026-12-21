@@ -94,6 +94,57 @@ final class KeyrivenCoreTests: XCTestCase {
         XCTAssertFalse(raw.contains("/System/Applications"))
     }
 
+    func testMonitorCommandCoreResultKeepsAppPrefixedIDAndUsageIdentity() throws {
+        let usage = temporaryUsagePath("monitor-command")
+        defer { try? FileManager.default.removeItem(at: usage.deletingLastPathComponent()) }
+        let core = try KeyrivenCore(usagePath: usage.path)
+        let monitorID = "io.github.prakhar-1005.keyriven.monitor-command"
+        try core.setCatalog([
+            CoreApp(
+                id: "com.example.alpha",
+                name: "Alpha",
+                subtitle: "Application",
+                keywords: ["alpha"],
+                iconRef: "/Applications/Alpha.app",
+                launchTarget: "/Applications/Alpha.app"
+            ),
+            CoreApp(
+                id: monitorID,
+                name: "Keyriven Monitor",
+                subtitle: "Command · Remote host dashboard",
+                keywords: ["monitor", "hosts", "remote", "ssh", "metrics", "dashboard"],
+                iconRef: "symbol:waveform.path.ecg",
+                launchTarget: ""
+            ),
+        ])
+
+        let search = try core.search(query: "key", files: [], filesReady: true, now: 1_760_000_000)
+        let result = try XCTUnwrap(search.results.first)
+        XCTAssertEqual(result.id, "app:\(monitorID)")
+        XCTAssertEqual(result.kind, "app")
+        XCTAssertEqual(result.resultKind, .app)
+        XCTAssertEqual(result.title, "Keyriven Monitor")
+        XCTAssertEqual(result.action, "launch_app")
+        XCTAssertEqual(result.resultAction, .launchApp)
+        XCTAssertEqual(result.value, monitorID, "empty launchTarget falls back to catalog id")
+        XCTAssertTrue(result.actionable)
+
+        let empty = try core.search(query: "", files: [], filesReady: true, now: 1_760_000_000)
+        XCTAssertEqual(empty.results.count, 2)
+        XCTAssertEqual(empty.results.first?.title, "Alpha")
+        XCTAssertEqual(empty.results[1].id, "app:\(monitorID)")
+        XCTAssertEqual(empty.results.filter { $0.id == "app:\(monitorID)" }.count, 1)
+
+        XCTAssertEqual(empty.results[1].score, 0)
+        XCTAssertTrue(core.recordUse(for: result, now: 1_760_000_000))
+        let afterUse = try core.search(query: "", files: [], filesReady: true, now: 1_760_000_000)
+        XCTAssertEqual(afterUse.results[1].id, "app:\(monitorID)")
+        XCTAssertGreaterThan(afterUse.results[1].score, 0)
+        let raw = try String(contentsOf: usage, encoding: .utf8)
+        XCTAssertFalse(raw.contains(monitorID))
+        XCTAssertFalse(raw.contains("Keyriven Monitor"))
+    }
+
     func testFileRoutingSpotlightBatchAndIndexedIndex() throws {
         let core = try KeyrivenCore()
         try core.setCatalog(sampleApps())

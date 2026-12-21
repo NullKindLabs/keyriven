@@ -272,6 +272,9 @@ final class ResultRowView: NSView {
 
     private static func helpText(for result: CoreResult) -> String? {
         guard result.actionable else { return nil }
+        if result.isMonitorCommand {
+            return "Press Return to open Keyriven Monitor."
+        }
         switch result.resultAction {
         case .launchApp:
             return "Press Return to open this application."

@@ -62,15 +62,20 @@ validation status.
   bridge, system-SSH transport, polling engine/backoff, bounded history and
   formatting (tested on Linux and macOS).
 - `Sources/Keyriven` — `KeyrivenApp` library: AppKit palette, catalog cache,
-  Spotlight, hotkeys (Option+Space default; Cmd+Space never automatic),
+  Spotlight, hotkeys (Control+Space default, Option+Space fallback; Cmd+Space
+  never automatic), accessible Settings (`⌘,` / menu bar / status menu) with
+  native shortcut recorder, persistence/reset/conflict preservation, empty
+  launcher Monitor command pinned second with Applications fallback,
   single-instance lock, status item, optional Monitor menu-bar dashboard
   (`--monitor` / `monitor` command), `--smoke`.
 - `Sources/KeyrivenMain` — thin executable `main.swift`.
 - `Tests/KeyrivenBridgeTests` — XCTest integration tests against the real
-  Rust core.
+  Rust core, including the app-prefixed Monitor command result/usage identity.
 - `Tests/KeyrivenAppTests` — hosted macOS tests for real AppKit palette
-  typing/search/cancel/backspace/close, async file results, `NSMetadataQuery`
-  lifecycle/cancellation, hotkey conflicts/key-repeat gating, and
+  typing/search/cancel/backspace/close, Monitor keyboard/mouse activation
+  callbacks, empty-launcher pinning, ordinary app launch, async file results,
+  `NSMetadataQuery` lifecycle/cancellation, hotkey occupancy/conflicts/
+  key-repeat gating, Settings recorder/persistence/reset/display updates, and
   single-instance lock/ready handshake.
 - `Tests/KeyrivenMonitorKitTests` — monitor fixtures, mocked SSH failure cases,
   polling/alert tests against the real Rust core.
@@ -79,7 +84,8 @@ See [docs/monitor.md](../../docs/monitor.md) for Monitor setup, sample config
 and limitations.
 
 `--smoke --smoke-report <path>` runs headless packaged checks (bundle id, core
-FFI, calculator/hints/ranking/file routing, real `/Applications` discovery,
-cache round-trip, Option+Space default/no-Cmd+Space fallback, Spotlight
+FFI, calculator/hints/ranking/file routing, Monitor result/empty-query second
+row, real `/Applications` discovery, cache round-trip, Control+Space default
+with Option+Space fallback/no-Cmd+Space automatic candidate, Spotlight
 candidate filtering, and single-instance lock/ready handshake) and exits 0
 only when every check passes.
