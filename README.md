@@ -1,40 +1,37 @@
 <div align="center">
-
-# Keyriven
-
-**Everything within reach.**
-
-Launch apps, find files, and run commands from one search bar.
-
-Download for [Linux](https://github.com/prakhar-1005/keyriven/releases/download/v0.1.0-alpha.5/keyriven_0.1.0-alpha.5_amd64.deb) · [macOS](https://github.com/prakhar-1005/keyriven/releases/download/v0.1.0-alpha.5/Keyriven-0.1.0-alpha.5-macos-universal-unsigned.dmg) · [Windows](https://github.com/prakhar-1005/keyriven/releases/download/v0.1.0-alpha.5/Keyriven-0.1.0-alpha.5-windows-x64-unsigned.zip) · [Keyboard shortcuts](docs/desktop.md#keyboard) · [Setup guide](docs/desktop.md)
-
+  <img src="apps/desktop/data/keyriven.svg" width="68" alt="">
+  <h1>Keyriven</h1>
+  <p><strong>Everything within reach.</strong><br>
+  Launch apps, find files, and run commands from your keyboard.</p>
 </div>
 
-## Get started
+## Download
 
-- **Linux (Ubuntu GNOME, x86-64):** download the `.deb` and open it to install.
-- **macOS (universal, unsigned):** open the `.dmg` and drag `Keyriven.app` to Applications. On first launch, allow it via **System Settings → Privacy & Security → Open Anyway**.
-- **Windows (x64, unsigned):** unzip the download, keep `keyriven_core.dll` beside `Keyriven.exe`, and run `Keyriven.exe`. If SmartScreen warns, choose **More info → Run anyway**.
+| Platform | Alpha 5 | Installation |
+| :--- | :--- | :--- |
+| **macOS** · Apple Silicon & Intel | [DMG][mac] | Drag Keyriven to Applications. |
+| **Windows** · x64 | [ZIP][win] | Extract the folder and open `Keyriven.exe`. |
+| **Linux** · x86-64 | [DEB][deb] · [AppImage][app] | Install the DEB on Ubuntu or make the AppImage executable. |
 
-Open the launcher and start typing. Use <kbd>↑</kbd> <kbd>↓</kbd> to choose a result, <kbd>Enter</kbd> to select it, and <kbd>Esc</kbd> to close.
+The Mac and Windows builds are unsigned previews. [Release notes and checksums][releases]
 
 ## Try it
 
-| Type | What happens |
-| --- | --- |
-| `firefox` | Find Firefox and open it |
-| `/ report` | Find files with “report” in the name |
-| `= 125 * 8` | Calculate **1,000** and copy the result |
-| `> whoami` | Review a shell command before running it |
-| `? Explain DNS` | Ask your AI provider after you press Enter |
+Open Keyriven and type. Use <kbd>↑</kbd> <kbd>↓</kbd> to navigate, <kbd>Enter</kbd> to select, and <kbd>Esc</kbd> to close.
 
-App search, file search, and calculations work offline. [AI](docs/desktop.md#byok-ai--queries) and [MCP tools](docs/engine.md) are optional, and **Keyriven Monitor** (`monitor` command / macOS menu-bar dashboard) is an optional, off-by-default way to watch your own Linux hosts over existing SSH — see [docs/monitor.md](docs/monitor.md).
+- `firefox` — Open an installed app.
+- `/ report` — Find a file by name.
+- `= 125 * 8` — Calculate and copy the result.
 
-**Download** · [Linux `.deb`](https://github.com/prakhar-1005/keyriven/releases/download/v0.1.0-alpha.5/keyriven_0.1.0-alpha.5_amd64.deb) · [Linux AppImage](https://github.com/prakhar-1005/keyriven/releases/download/v0.1.0-alpha.5/keyriven-0.1.0-alpha.5-x86_64.AppImage) · [macOS `.dmg`](https://github.com/prakhar-1005/keyriven/releases/download/v0.1.0-alpha.5/Keyriven-0.1.0-alpha.5-macos-universal-unsigned.dmg) · [Windows `.zip`](https://github.com/prakhar-1005/keyriven/releases/download/v0.1.0-alpha.5/Keyriven-0.1.0-alpha.5-windows-x64-unsigned.zip)<br>
-[All releases and checksums](https://github.com/prakhar-1005/keyriven/releases)
+On **macOS**, type `monitor` to [check your Linux computer over SSH](docs/monitor.md).<br>
+On **Linux**, run `> whoami` after confirmation or [connect your own AI provider](docs/desktop.md#byok-ai--queries).
 
-## License
+---
 
-Keyriven is open source software licensed under the [MIT License](LICENSE).
+[Linux guide](docs/desktop.md) · [macOS and Windows guide](docs/ports.md) · [MCP tools](docs/engine.md) · [MIT License](LICENSE)
 
-Copyright © 2026 Prakhar Pandey.
+[mac]: https://github.com/prakhar-1005/keyriven/releases/download/v0.1.0-alpha.5/Keyriven-0.1.0-alpha.5-macos-universal-unsigned.dmg
+[win]: https://github.com/prakhar-1005/keyriven/releases/download/v0.1.0-alpha.5/Keyriven-0.1.0-alpha.5-windows-x64-unsigned.zip
+[deb]: https://github.com/prakhar-1005/keyriven/releases/download/v0.1.0-alpha.5/keyriven_0.1.0-alpha.5_amd64.deb
+[app]: https://github.com/prakhar-1005/keyriven/releases/download/v0.1.0-alpha.5/keyriven-0.1.0-alpha.5-x86_64.AppImage
+[releases]: https://github.com/prakhar-1005/keyriven/releases/tag/v0.1.0-alpha.5
