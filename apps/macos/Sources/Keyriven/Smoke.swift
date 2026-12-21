@@ -124,7 +124,8 @@ public enum Smoke {
             check(
                 "core_ai_routing",
                 aiRouting.mode == "ai" && aiRouting.fileQuery == nil
-                    && aiRow?.resultKind == .ai && aiRow?.resultAction == .askAi
+                    && aiRow?.resultKind == CoreResultKind.ai
+                    && aiRow?.resultAction == CoreAction.askAi
                     && aiRow?.actionable == true && aiRow?.value == "what is 2+2"
                     && aiBare.mode == "hint"
                     && aiBare.results.allSatisfy { !$0.actionable },
