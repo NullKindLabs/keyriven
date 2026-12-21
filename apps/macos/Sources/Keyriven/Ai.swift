@@ -123,8 +123,8 @@ final class AiSettingsStore {
     }
 
     func save(_ settings: AiSettings) {
-        guard Self.validateBaseURL(settings.baseURL) == nil,
-              Self.validateModel(settings.model) == nil
+        guard AiSettings.validateBaseURL(settings.baseURL) == nil,
+              AiSettings.validateModel(settings.model) == nil
         else {
             return
         }
@@ -334,7 +334,7 @@ protocol AiRequesting: AnyObject {
 /// 3xx status as a readable error) so the Authorization header can never be
 /// forwarded to a different endpoint, and only the configured endpoint is
 /// contacted. Response bodies are bounded before parsing.
-final class AiHTTPRequest: NSObject, URLSessionDataDelegate, AiCancellable {
+final class AiHTTPRequest: NSObject, URLSessionDataDelegate, AiCancellable, @unchecked Sendable {
     static let maxResponseBytes = 256 * 1024
 
     private var session: URLSession?
