@@ -17,11 +17,14 @@ The Mac and Windows builds are unsigned previews. [Release notes and checksums][
 
 ## Try it
 
-Open Keyriven and type. Use <kbd>↑</kbd> <kbd>↓</kbd> to navigate, <kbd>Enter</kbd> to select, and <kbd>Esc</kbd> to close.
+Open Keyriven and type. Use <kbd>↑</kbd> <kbd>↓</kbd> to navigate, <kbd>Tab</kbd> for contextual actions on the selected result, <kbd>Enter</kbd> to select, and <kbd>Esc</kbd> to close.
 
 - `firefox` — Open an installed app.
 - `/ report` — Find a file by name.
 - `= 125 * 8` — Calculate and copy the result.
+- `!sig` — Preview and copy a local plain-text snippet (`{date}` expands; manage snippets in Settings/configuration).
+- `gh` — Open a quicklink by its local alias (favorites and aliases are stored only on this computer).
+- `~ note` — Search opt-in, local, text-only clipboard history (off by default; pause/clear in Settings).
 - `? explain this` — Ask your own OpenAI-compatible provider on Enter (BYOK, optional; Linux, macOS and Windows).
 
 On **macOS**, type `monitor` to [check your Linux computer over SSH](docs/monitor.md).<br>
