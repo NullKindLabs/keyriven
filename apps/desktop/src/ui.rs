@@ -12,6 +12,7 @@
 use crate::ai::{self, AiConfig, AiTracker};
 use crate::autostart::{resolve_from_env, AutostartOutcome, Executable};
 use crate::catalog::{launch_app, load_apps, AppEntry};
+use crate::clipboard::{self, ClipboardStore};
 use crate::engine::{Action, EngineClient, EngineEvent, EngineItem, PendingKind};
 use crate::first_run::{
     apply_autostart_choice, apply_shortcut_choice, current_shortcut_status, mark_welcome_done,
@@ -19,12 +20,16 @@ use crate::first_run::{
     welcome_outcome, SessionContext,
 };
 use crate::present::{
-    self, footer_hint, row_copy, RowContext, RowCopy, RowIcon, RowKind, CARD_WIDTH, CONTENT_GUTTER,
+    self, context_actions, favorite_target, footer_hint, is_file_engine_item, row_copy,
+    ContextAction, RowContext, RowCopy, RowIcon, RowKind, CARD_WIDTH, CONTENT_GUTTER,
     FOOTER_HEIGHT, HEADER_HEIGHT, ICON_BOX, VISIBLE_ROWS,
 };
 use crate::search::{ai_question, engine_query};
-use crate::settings::{load_usage, save_usage, Accent, ColorScheme, Settings, UsageMap};
+use crate::settings::{
+    load_usage, save_usage, Accent, ColorScheme, FavoriteRef, Settings, UsageMap,
+};
 use crate::shortcut::{Chord, ConflictState, ProcessGSettings, SetupOutcome};
+use crate::snippets::{parse_snippet_line, snippet_to_line, today_date};
 use crate::theme::{self, PaletteMode};
 use gtk4::gdk;
 use gtk4::gio;
@@ -53,6 +58,13 @@ struct Launcher {
     status: gtk4::Label,
     help_btn: gtk4::Button,
     help_popover: gtk4::Popover,
+    actions_popover: gtk4::Popover,
+    actions_box: gtk4::Box,
+    context_open: bool,
+    context_kind: Option<RowKind>,
+    context_actions: Vec<ContextAction>,
+    context_index: usize,
+    context_buttons: Vec<gtk4::Button>,
     footer_action: gtk4::Label,
     footer_keycap: gtk4::Label,
     css: gtk4::CssProvider,
@@ -61,6 +73,8 @@ struct Launcher {
     apps: Vec<AppEntry>,
     settings: Settings,
     usage: UsageMap,
+    clipboard: ClipboardStore,
+    clipboard_background_available: bool,
     system_dark: bool,
 
     rows: Vec<RowKind>,
@@ -309,9 +323,26 @@ fn build_launcher(app: &gtk4::Application, hidden_launch: bool) -> Rc<RefCell<La
     card.append(&footer);
     window.set_child(Some(&card));
 
+    // --- contextual action panel (Tab on a result) --------------------------
+    let actions_popover = gtk4::Popover::new();
+    actions_popover.add_css_class("keyriven-actions");
+    actions_popover.set_has_arrow(false);
+    actions_popover.set_focusable(true);
+    let actions_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    actions_box.set_size_request(240, -1);
+    actions_box.set_margin_top(10);
+    actions_box.set_margin_bottom(10);
+    actions_box.set_margin_start(10);
+    actions_box.set_margin_end(10);
+    actions_popover.set_child(Some(&actions_box));
+    actions_popover.set_parent(&list);
+
     // --- discoverable help popover for prefixes & real shortcuts ----------
     let help_popover = build_help_popover(&help_btn);
 
+    let wayland = clipboard::is_wayland_session();
+    let (clipboard, _clipboard_diag) =
+        ClipboardStore::load(crate::settings::state_dir().join("clipboard-history.json"));
     let (ai_tx, ai_rx) = channel::<(u64, Result<String, String>)>();
     let launcher = Rc::new(RefCell::new(Launcher {
         window: window.clone(),
@@ -325,6 +356,13 @@ fn build_launcher(app: &gtk4::Application, hidden_launch: bool) -> Rc<RefCell<La
         status,
         help_btn: help_btn.clone(),
         help_popover: help_popover.clone(),
+        actions_popover: actions_popover.clone(),
+        actions_box: actions_box.clone(),
+        context_open: false,
+        context_kind: None,
+        context_actions: Vec::new(),
+        context_index: 0,
+        context_buttons: Vec::new(),
         footer_action: footer_action.clone(),
         footer_keycap: footer_keycap.clone(),
         css: gtk4::CssProvider::new(),
@@ -332,6 +370,8 @@ fn build_launcher(app: &gtk4::Application, hidden_launch: bool) -> Rc<RefCell<La
         apps: load_apps(),
         settings,
         usage: load_usage(),
+        clipboard,
+        clipboard_background_available: !wayland,
         system_dark,
         rows: Vec::new(),
         engine: Rc::new(EngineClient::new()),
@@ -407,6 +447,35 @@ fn build_launcher(app: &gtk4::Application, hidden_launch: bool) -> Rc<RefCell<La
     {
         let st = launcher.clone();
         help_popover.connect_closed(move |_| on_help_closed(&st));
+    }
+    {
+        let st = launcher.clone();
+        actions_popover.connect_closed(move |_| on_actions_closed(&st));
+    }
+    {
+        let keys = gtk4::EventControllerKey::new();
+        keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let st = launcher.clone();
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            on_actions_key(&st, key, modifiers).into()
+        });
+        actions_popover.add_controller(keys);
+    }
+    if !wayland {
+        // X11 clipboard change notifications are event-driven (no polling).
+        // The callback checks opt-in/pause state and skips sensitive formats.
+        let st = launcher.clone();
+        let display_clipboard = display.clipboard();
+        display_clipboard.connect_changed(move |clip| {
+            let want = {
+                let l = st.borrow();
+                l.settings.clipboard_history_enabled && !l.settings.clipboard_history_paused
+            };
+            if !want {
+                return;
+            }
+            capture_clipboard_from(st.clone(), clip.clone(), "x11", None);
+        });
     }
     {
         // The popover owns the keyboard grab while open, so it must keep the
@@ -1289,6 +1358,7 @@ fn hide_launcher(st: &Rc<RefCell<Launcher>>) {
         cancel_debounce(&mut l);
     }
     close_help(st);
+    close_actions_panel(st);
     // Extract the entry first so no borrow is held while set_text fires
     // the changed callback (which takes borrow_mut).
     let entry = st.borrow().entry.clone();
@@ -1368,6 +1438,12 @@ fn on_help_key(st: &Rc<RefCell<Launcher>>, key: gdk::Key, modifiers: gdk::Modifi
         gdk::Key::Escape | gdk::Key::F1 | gdk::Key::Return | gdk::Key::KP_Enter => {
             close_help(st);
             focus_entry(st);
+            true
+        }
+        gdk::Key::Tab | gdk::Key::ISO_Left_Tab => {
+            close_help(st);
+            focus_entry(st);
+            open_actions_panel(st);
             true
         }
         gdk::Key::Down | gdk::Key::KP_Down => {
@@ -1452,8 +1528,9 @@ fn clear_progress_status(l: &Launcher) {
 // --- query handling -----------------------------------------------------------
 
 fn on_query_changed(st: &Rc<RefCell<Launcher>>, text: &str) {
-    // Typing dismisses the help popover; the query entry is the focus again.
+    // Typing dismisses popovers; the query entry is the focus again.
     close_help(st);
+    close_actions_panel(st);
     {
         let mut l = st.borrow_mut();
         cancel_debounce(&mut l);
@@ -1526,8 +1603,17 @@ fn on_enter(st: &Rc<RefCell<Launcher>>) {
 }
 
 fn on_key(st: &Rc<RefCell<Launcher>>, key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
+    if st.borrow().context_open {
+        return on_actions_key(st, key, modifiers);
+    }
     let ctrl = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
     match key {
+        gdk::Key::Tab | gdk::Key::ISO_Left_Tab => {
+            if st.borrow().help_popover.is_visible() {
+                close_help(st);
+            }
+            open_actions_panel(st)
+        }
         gdk::Key::Escape => {
             if st.borrow().help_popover.is_visible() {
                 close_help(st);
@@ -1711,11 +1797,20 @@ fn refresh(st: &Rc<RefCell<Launcher>>) {
 
 fn compute_rows(l: &Launcher) -> Vec<RowKind> {
     let query = l.entry.text();
+    let date = today_date();
     let ctx = RowContext {
         query: query.as_str(),
         apps: &l.apps,
         usage: &l.usage,
         quicklinks: &l.settings.quicklinks,
+        snippets: &l.settings.snippets,
+        favorites: &l.settings.favorites,
+        clipboard_entries: l.clipboard.entries(),
+        clipboard_enabled: l.settings.clipboard_history_enabled,
+        clipboard_paused: l.settings.clipboard_history_paused,
+        clipboard_background_available: l.clipboard_background_available,
+        now: clipboard::now_epoch_secs(),
+        date: date.as_str(),
         engine_items: &l.engine_items,
         engine_pending: l.pending.is_some(),
         engine_notice: l.engine_notice.as_deref(),
@@ -1859,6 +1954,476 @@ fn render_rows_snap(l: &Launcher) {
     }
 }
 
+// --- contextual action panel --------------------------------------------------
+
+fn close_actions_panel(st: &Rc<RefCell<Launcher>>) {
+    let popover = {
+        let l = st.borrow();
+        if !l.context_open && !l.actions_popover.is_visible() {
+            return;
+        }
+        l.actions_popover.clone()
+    };
+    popover.popdown();
+}
+
+fn on_actions_closed(st: &Rc<RefCell<Launcher>>) {
+    let (visible, active) = {
+        let mut l = st.borrow_mut();
+        l.context_open = false;
+        l.context_kind = None;
+        l.context_actions.clear();
+        l.context_buttons.clear();
+        l.context_index = 0;
+        (l.window.is_visible(), l.window.is_active())
+    };
+    if visible && active && !st.borrow().help_open {
+        focus_entry(st);
+    }
+}
+
+fn open_actions_panel(st: &Rc<RefCell<Launcher>>) -> bool {
+    let (kind, title, actions) = {
+        let l = st.borrow();
+        let idx = l
+            .list
+            .selected_row()
+            .map(|row| row.index() as usize)
+            .unwrap_or(0);
+        let Some(kind) = l.rows.get(idx).cloned() else {
+            return false;
+        };
+        if !kind.actionable() {
+            return false;
+        }
+        let actions = context_actions(&kind, &l.apps, &l.settings.favorites);
+        if actions.is_empty() {
+            set_status(&l, Some("No actions for this result"));
+            return false;
+        }
+        let title = row_copy(&kind, &l.apps).title;
+        (kind, title, actions)
+    };
+
+    let mut buttons = Vec::new();
+    {
+        let mut l = st.borrow_mut();
+        while let Some(child) = l.actions_box.first_child() {
+            l.actions_box.remove(&child);
+        }
+        let heading = gtk4::Label::new(Some(&title));
+        heading.add_css_class("keyriven-help-title");
+        heading.set_xalign(0.0);
+        heading.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        heading.set_max_width_chars(32);
+        l.actions_box.append(&heading);
+        for action in &actions {
+            let btn = gtk4::Button::with_label(action.label);
+            btn.set_halign(gtk4::Align::Fill);
+            btn.set_focus_on_click(true);
+            btn.add_css_class("keyriven-action-btn");
+            let st_cb = st.clone();
+            let kind_cb = kind.clone();
+            let id = action.id;
+            btn.connect_clicked(move |_| {
+                perform_context_action(&st_cb, kind_cb.clone(), id);
+            });
+            l.actions_box.append(&btn);
+            buttons.push(btn);
+        }
+        l.context_kind = Some(kind);
+        l.context_actions = actions;
+        l.context_buttons = buttons.clone();
+        l.context_index = 0;
+        l.context_open = true;
+        l.actions_popover.popup();
+    }
+    if let Some(first) = buttons.first() {
+        let first = first.clone();
+        glib::idle_add_local_once(move || {
+            if first.is_realized() {
+                first.grab_focus();
+            }
+        });
+    }
+    true
+}
+
+fn cycle_context_action(st: &Rc<RefCell<Launcher>>, delta: i32) {
+    let (buttons, current) = {
+        let l = st.borrow();
+        (l.context_buttons.clone(), l.context_index)
+    };
+    if buttons.is_empty() {
+        return;
+    }
+    let count = buttons.len() as i32;
+    let next = ((current as i32 + delta).rem_euclid(count)) as usize;
+    {
+        let mut l = st.borrow_mut();
+        l.context_index = next;
+    }
+    if let Some(btn) = buttons.get(next) {
+        btn.grab_focus();
+    }
+}
+
+fn activate_focused_action(st: &Rc<RefCell<Launcher>>) {
+    let (kind, id) = {
+        let l = st.borrow();
+        let Some(kind) = l.context_kind.clone() else {
+            return;
+        };
+        let Some(action) = l.context_actions.get(l.context_index) else {
+            return;
+        };
+        (kind, action.id)
+    };
+    perform_context_action(st, kind, id);
+}
+
+fn on_actions_key(st: &Rc<RefCell<Launcher>>, key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
+    let ctrl = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
+    let alt = modifiers.contains(gdk::ModifierType::ALT_MASK);
+    let shift = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
+    let forward_char = |ch: Option<char>| -> bool {
+        let Some(ch) = ch.filter(|c| !c.is_control()) else {
+            return false;
+        };
+        close_actions_panel(st);
+        let entry = st.borrow().entry.clone();
+        let mut text = entry.text().to_string();
+        text.push(ch);
+        entry.set_text(&text);
+        entry.set_position(-1);
+        focus_entry(st);
+        true
+    };
+    match key {
+        gdk::Key::Escape => {
+            close_actions_panel(st);
+            focus_entry(st);
+            true
+        }
+        gdk::Key::Tab | gdk::Key::ISO_Left_Tab => {
+            let delta = if key == gdk::Key::ISO_Left_Tab || shift {
+                -1
+            } else {
+                1
+            };
+            cycle_context_action(st, delta);
+            true
+        }
+        gdk::Key::Down | gdk::Key::KP_Down | gdk::Key::Right | gdk::Key::KP_Right => {
+            cycle_context_action(st, 1);
+            true
+        }
+        gdk::Key::Up | gdk::Key::KP_Up | gdk::Key::Left | gdk::Key::KP_Left => {
+            cycle_context_action(st, -1);
+            true
+        }
+        gdk::Key::Return | gdk::Key::KP_Enter => {
+            activate_focused_action(st);
+            true
+        }
+        gdk::Key::comma if ctrl => {
+            close_actions_panel(st);
+            open_settings(st);
+            true
+        }
+        gdk::Key::q if ctrl => {
+            hide_launcher(st);
+            true
+        }
+        gdk::Key::BackSpace if !ctrl && !alt => {
+            close_actions_panel(st);
+            let entry = st.borrow().entry.clone();
+            let text = entry.text().to_string();
+            let mut chars: Vec<char> = text.chars().collect();
+            chars.pop();
+            let trimmed: String = chars.into_iter().collect();
+            entry.set_text(&trimmed);
+            entry.set_position(-1);
+            focus_entry(st);
+            true
+        }
+        _ if !ctrl && !alt => forward_char(key.to_unicode()),
+        _ => false,
+    }
+}
+
+fn copy_launcher_text(l: &Launcher, text: &str) {
+    let display = gtk4::prelude::RootExt::display(&l.window);
+    display.clipboard().set_text(text);
+}
+
+fn open_path_with_default(path: &str) -> bool {
+    let file = gio::File::for_path(path);
+    gio::AppInfo::launch_default_for_uri(&file.uri(), gio::AppLaunchContext::NONE).is_ok()
+}
+
+fn reveal_path(path: &str) -> bool {
+    let file = gio::File::for_path(path);
+    let target = file.parent().unwrap_or(file);
+    gio::AppInfo::launch_default_for_uri(&target.uri(), gio::AppLaunchContext::NONE).is_ok()
+}
+
+fn toggle_favorite_action(st: &Rc<RefCell<Launcher>>, kind: &RowKind, add: bool) {
+    let target = {
+        let l = st.borrow();
+        favorite_target(kind, &l.apps)
+    };
+    let Some((fav_kind, key)) = target else {
+        return;
+    };
+    let mut saved = true;
+    {
+        let mut l = st.borrow_mut();
+        if add {
+            if !l
+                .settings
+                .favorites
+                .iter()
+                .any(|fav| fav.kind == fav_kind && fav.key == key)
+            {
+                l.settings.favorites.push(FavoriteRef {
+                    kind: fav_kind.to_string(),
+                    key: key.clone(),
+                });
+            }
+        } else {
+            l.settings
+                .favorites
+                .retain(|fav| !(fav.kind == fav_kind && fav.key == key));
+        }
+        if l.settings.save().is_err() {
+            saved = false;
+        }
+    }
+    refresh(st);
+    let l = st.borrow();
+    let text = if !saved {
+        "Could not save favorites".to_string()
+    } else if add {
+        "Added to Favorites".to_string()
+    } else {
+        "Removed from Favorites".to_string()
+    };
+    set_status(&l, Some(&text));
+}
+
+fn perform_context_action(st: &Rc<RefCell<Launcher>>, kind: RowKind, action_id: &str) {
+    match action_id {
+        "add_favorite" => {
+            close_actions_panel(st);
+            toggle_favorite_action(st, &kind, true);
+            return;
+        }
+        "remove_favorite" => {
+            close_actions_panel(st);
+            toggle_favorite_action(st, &kind, false);
+            return;
+        }
+        _ => {}
+    }
+    close_actions_panel(st);
+    match kind {
+        RowKind::App(_) => {
+            if matches!(action_id, "open_app") {
+                if let Some(idx) = st.borrow().rows.iter().position(|row| row == &kind) {
+                    activate_row(st, idx);
+                }
+            }
+        }
+        RowKind::QuickLink(_, url) => match action_id {
+            "open_url" => {
+                let win = st.borrow().window.clone();
+                gtk4::show_uri(Some(&win), &url, 0);
+                hide_launcher(st);
+            }
+            "copy_url" => {
+                let l = st.borrow();
+                copy_launcher_text(&l, &url);
+                set_status(&l, Some("Copied URL to clipboard"));
+            }
+            _ => {}
+        },
+        RowKind::Snippet { name, rendered } => match action_id {
+            "copy" => {
+                let l = st.borrow();
+                copy_launcher_text(&l, &rendered);
+                set_status(&l, Some(&format!("Copied snippet !{name} to clipboard")));
+            }
+            "preview" => {
+                let l = st.borrow();
+                show_detail(&l, &rendered);
+                set_status(&l, Some(&format!("Snippet !{name}")));
+            }
+            _ => {}
+        },
+        RowKind::Clipboard { id, text, .. } => match action_id {
+            "copy" => {
+                let l = st.borrow();
+                copy_launcher_text(&l, &text);
+                set_status(&l, Some("Copied to clipboard"));
+            }
+            "preview" => {
+                let l = st.borrow();
+                show_detail(&l, &text);
+                set_status(&l, Some("Clipboard entry"));
+            }
+            "pin_clipboard" | "unpin_clipboard" => {
+                let pinned = action_id == "pin_clipboard";
+                let result = {
+                    let mut l = st.borrow_mut();
+                    l.clipboard
+                        .set_pinned(&id, pinned, clipboard::now_epoch_secs())
+                };
+                refresh(st);
+                let l = st.borrow();
+                let message = match result {
+                    Ok(()) if pinned => "Pinned clipboard entry".to_string(),
+                    Ok(()) => "Unpinned clipboard entry".to_string(),
+                    Err(err) => err,
+                };
+                set_status(&l, Some(&message));
+            }
+            _ => {}
+        },
+        RowKind::Engine(item) => match action_id {
+            "open_file" | "reveal_file" => {
+                if action_id == "open_file" && !is_file_engine_item(&item) {
+                    return;
+                }
+                let ok = if action_id == "reveal_file" {
+                    reveal_path(&item.value)
+                } else {
+                    open_path_with_default(&item.value)
+                };
+                if ok {
+                    hide_launcher(st);
+                } else {
+                    let l = st.borrow();
+                    set_status(
+                        &l,
+                        Some(if action_id == "reveal_file" {
+                            "Could not reveal that file in its folder"
+                        } else {
+                            "Could not open that file"
+                        }),
+                    );
+                }
+            }
+            "copy_path" => {
+                let l = st.borrow();
+                copy_launcher_text(&l, &item.value);
+                set_status(&l, Some("Copied path to clipboard"));
+            }
+            "copy" => {
+                let l = st.borrow();
+                copy_launcher_text(&l, &item.value);
+                if item.subtitle == "Calculator" {
+                    set_status(&l, Some(&format!("Copied to clipboard: {}", item.value)));
+                } else {
+                    set_status(&l, Some("Copied to clipboard"));
+                }
+            }
+            "preview" => {
+                let l = st.borrow();
+                show_detail(&l, &item.value);
+                set_status(&l, Some(&item.subtitle));
+            }
+            _ => {}
+        },
+        RowKind::AiAnswer(answer) => match action_id {
+            "copy" => {
+                let l = st.borrow();
+                copy_launcher_text(&l, &answer);
+                set_status(&l, Some("Copied AI answer to clipboard"));
+            }
+            "preview" => {
+                let l = st.borrow();
+                show_detail(&l, &answer);
+                set_status(&l, Some("Answer from your AI provider"));
+            }
+            _ => {}
+        },
+        RowKind::AiSubmit | RowKind::Status(_) => {}
+    }
+}
+
+type ClipboardDone = Rc<dyn Fn(Result<String, String>)>;
+
+fn capture_clipboard_from(
+    st: Rc<RefCell<Launcher>>,
+    clip: gdk::Clipboard,
+    source: &'static str,
+    done: Option<ClipboardDone>,
+) {
+    let mime_types: Vec<String> = clip
+        .formats()
+        .mime_types()
+        .into_iter()
+        .map(|mime| mime.to_string())
+        .collect();
+    if clipboard::sensitive_formats(&mime_types) {
+        if let Some(done) = done {
+            done(Err(
+                "Clipboard content is marked sensitive; not captured".to_string()
+            ));
+        }
+        return;
+    }
+    clip.read_text_async(gio::Cancellable::NONE, move |result| {
+        let outcome = match result {
+            Ok(Some(text)) => {
+                let outcome = {
+                    let mut l = st.borrow_mut();
+                    let enabled = l.settings.clipboard_history_enabled;
+                    let paused = l.settings.clipboard_history_paused;
+                    let exclusions = l.settings.clipboard_exclusions.clone();
+                    let outcome = l.clipboard.record(
+                        text.as_str(),
+                        source,
+                        false,
+                        enabled,
+                        paused,
+                        &exclusions,
+                        clipboard::now_epoch_secs(),
+                    );
+                    outcome
+                };
+                if outcome.recorded {
+                    let should_refresh = {
+                        let l = st.borrow();
+                        l.window.is_visible() && l.entry.text().starts_with('~')
+                    };
+                    if should_refresh {
+                        refresh(&st);
+                    }
+                    Ok("Captured clipboard text".to_string())
+                } else {
+                    let reason = match outcome.reason {
+                        Some("disabled") => "Clipboard history is off",
+                        Some("paused") => "Clipboard capture is paused",
+                        Some("too_large") => "Clipboard text is too large to save",
+                        Some("excluded") => "Clipboard text matched an exclusion",
+                        Some("empty") | Some("not_text") => "Clipboard has no plain text",
+                        Some("bounds") => "Clipboard history is full of pinned items",
+                        _ => "Clipboard text was not captured",
+                    };
+                    Err(reason.to_string())
+                }
+            }
+            Ok(None) => Err("Clipboard has no plain text".to_string()),
+            Err(_) => Err("Could not read the clipboard".to_string()),
+        };
+        if let Some(done) = done {
+            done(outcome);
+        }
+    });
+}
+
 // --- activation --------------------------------------------------------------
 
 fn activate_row(st: &Rc<RefCell<Launcher>>, idx: usize) {
@@ -1888,6 +2453,18 @@ fn activate_row(st: &Rc<RefCell<Launcher>>, idx: usize) {
             let win = st.borrow().window.clone();
             gtk4::show_uri(Some(&win), &url, 0);
             hide_launcher(st);
+        }
+        RowKind::Snippet { rendered, .. } => {
+            let l = st.borrow();
+            let display = gtk4::prelude::RootExt::display(&l.window);
+            display.clipboard().set_text(&rendered);
+            set_status(&l, Some("Copied snippet to clipboard"));
+        }
+        RowKind::Clipboard { text, .. } => {
+            let l = st.borrow();
+            let display = gtk4::prelude::RootExt::display(&l.window);
+            display.clipboard().set_text(&text);
+            set_status(&l, Some("Copied to clipboard"));
         }
         RowKind::Engine(item) => match item.action {
             Action::Copy => {
@@ -2103,6 +2680,174 @@ fn open_confirm(st: &Rc<RefCell<Launcher>>, item: EngineItem) {
     dialog.present();
 }
 
+fn refresh_clipboard_manager(
+    st: &Rc<RefCell<Launcher>>,
+    list: &gtk4::ListBox,
+    search: &gtk4::Entry,
+    status: &gtk4::Label,
+    summary: &gtk4::Label,
+) {
+    while let Some(child) = list.first_child() {
+        list.remove(&child);
+    }
+    let query = search.text().to_string();
+    let now = clipboard::now_epoch_secs();
+    let (entries, total_stored, total_bytes) = {
+        let l = st.borrow();
+        let entries: Vec<crate::clipboard::ClipboardEntry> = l
+            .clipboard
+            .visible_entries(&query, now)
+            .into_iter()
+            .cloned()
+            .collect();
+        (entries, l.clipboard.len(), l.clipboard.total_bytes())
+    };
+    summary.set_text(&format!(
+        "{} shown · {} stored · {} bytes · stored only on this computer",
+        entries.len(),
+        total_stored,
+        total_bytes
+    ));
+    if entries.is_empty() {
+        let empty = gtk4::Label::new(Some(if query.trim().is_empty() {
+            "No clipboard history yet."
+        } else {
+            "No matching clipboard entries."
+        }));
+        empty.set_xalign(0.0);
+        empty.add_css_class("dim-label");
+        empty.set_margin_top(6);
+        empty.set_margin_bottom(6);
+        let row = gtk4::ListBoxRow::new();
+        row.set_activatable(false);
+        row.set_selectable(false);
+        row.set_can_focus(false);
+        row.set_child(Some(&empty));
+        list.append(&row);
+        return;
+    }
+    for entry in entries {
+        let row = gtk4::ListBoxRow::new();
+        row.set_activatable(false);
+        row.set_selectable(false);
+        row.set_can_focus(false);
+        let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        hbox.set_margin_top(4);
+        hbox.set_margin_bottom(4);
+        hbox.set_margin_start(4);
+        hbox.set_margin_end(4);
+        let title_line = entry
+            .text
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or(&entry.text)
+            .trim();
+        let preview: String = if title_line.chars().count() > 48 {
+            title_line.chars().take(48).collect::<String>() + "…"
+        } else {
+            title_line.to_string()
+        };
+        let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        text_col.set_hexpand(true);
+        let title = gtk4::Label::new(Some(&preview));
+        title.set_xalign(0.0);
+        title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        let sub_text = if entry.pinned {
+            "Pinned · kept until unpinned or cleared".to_string()
+        } else {
+            format!("Local clipboard · {}", entry.source)
+        };
+        let sub = gtk4::Label::new(Some(&sub_text));
+        sub.set_xalign(0.0);
+        sub.add_css_class("dim-label");
+        text_col.append(&title);
+        text_col.append(&sub);
+        hbox.append(&text_col);
+
+        let copy_btn = gtk4::Button::with_label("Copy");
+        copy_btn.set_valign(gtk4::Align::Center);
+        copy_btn.update_property(&[gtk4::accessible::Property::Label(&format!(
+            "Copy clipboard entry: {preview}"
+        ))]);
+        {
+            let st_copy = st.clone();
+            let text = entry.text.clone();
+            let status = status.clone();
+            copy_btn.connect_clicked(move |_| {
+                let window = st_copy.borrow().window.clone();
+                let display = gtk4::prelude::RootExt::display(&window);
+                display.clipboard().set_text(&text);
+                status.set_text("Copied clipboard entry to the clipboard.");
+            });
+        }
+        hbox.append(&copy_btn);
+
+        let pin_label = if entry.pinned { "Unpin" } else { "Pin" };
+        let pin_btn = gtk4::Button::with_label(pin_label);
+        pin_btn.set_valign(gtk4::Align::Center);
+        pin_btn.update_property(&[gtk4::accessible::Property::Label(&format!(
+            "{pin_label} clipboard entry: {preview}"
+        ))]);
+        {
+            let st_cb = st.clone();
+            let list_cb = list.clone();
+            let search_cb = search.clone();
+            let status_cb = status.clone();
+            let summary_cb = summary.clone();
+            let id = entry.id.clone();
+            let new_pinned = !entry.pinned;
+            pin_btn.connect_clicked(move |_| {
+                let result = {
+                    let mut l = st_cb.borrow_mut();
+                    l.clipboard
+                        .set_pinned(&id, new_pinned, clipboard::now_epoch_secs())
+                };
+                match result {
+                    Ok(()) => {
+                        status_cb.set_text(if new_pinned {
+                            "Pinned clipboard entry."
+                        } else {
+                            "Unpinned clipboard entry."
+                        });
+                    }
+                    Err(err) => status_cb.set_text(&err),
+                }
+                refresh_clipboard_manager(&st_cb, &list_cb, &search_cb, &status_cb, &summary_cb);
+            });
+        }
+        hbox.append(&pin_btn);
+
+        let delete_btn = gtk4::Button::with_label("Delete");
+        delete_btn.set_valign(gtk4::Align::Center);
+        delete_btn.update_property(&[gtk4::accessible::Property::Label(&format!(
+            "Delete clipboard entry: {preview}"
+        ))]);
+        {
+            let st_cb = st.clone();
+            let list_cb = list.clone();
+            let search_cb = search.clone();
+            let status_cb = status.clone();
+            let summary_cb = summary.clone();
+            let id = entry.id.clone();
+            delete_btn.connect_clicked(move |_| {
+                let result = {
+                    let mut l = st_cb.borrow_mut();
+                    l.clipboard.delete(&id)
+                };
+                status_cb.set_text(match result {
+                    Ok(true) => "Deleted clipboard entry.",
+                    Ok(false) => "Clipboard entry was already gone.",
+                    Err(_) => "Could not delete clipboard entry.",
+                });
+                refresh_clipboard_manager(&st_cb, &list_cb, &search_cb, &status_cb, &summary_cb);
+            });
+        }
+        hbox.append(&delete_btn);
+        row.set_child(Some(&hbox));
+        list.append(&row);
+    }
+}
+
 fn open_settings(st: &Rc<RefCell<Launcher>>) {
     close_help(st);
     let (window, settings, session, executable) = {
@@ -2122,7 +2867,7 @@ fn open_settings(st: &Rc<RefCell<Launcher>>) {
     dialog.set_transient_for(Some(&window));
     dialog.set_modal(true);
     dialog.set_title(Some("Keyriven Settings"));
-    dialog.set_default_size(560, -1);
+    dialog.set_default_size(640, 760);
 
     let content = dialog.content_area();
     content.set_margin_start(18);
@@ -2130,6 +2875,13 @@ fn open_settings(st: &Rc<RefCell<Launcher>>) {
     content.set_margin_top(14);
     content.set_margin_bottom(14);
     content.set_spacing(12);
+    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    let body_scroll = gtk4::ScrolledWindow::new();
+    body_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    body_scroll.set_propagate_natural_height(true);
+    body_scroll.set_max_content_height(620);
+    body_scroll.set_child(Some(&body));
+    body.append(&body_scroll);
 
     let grid = gtk4::Grid::new();
     grid.set_row_spacing(10);
@@ -2163,13 +2915,74 @@ fn open_settings(st: &Rc<RefCell<Launcher>>) {
     let ql_initial: Vec<String> = settings
         .quicklinks
         .iter()
-        .map(|q| format!("{} | {}", q.label, q.url))
+        .map(|q| {
+            if q.alias.is_empty() {
+                format!("{} | {}", q.label, q.url)
+            } else {
+                format!("{} | {} | {}", q.label, q.url, q.alias)
+            }
+        })
         .collect();
     ql_text.buffer().set_text(&ql_initial.join("\n"));
     let ql_scroll = gtk4::ScrolledWindow::new();
     ql_scroll.set_child(Some(&ql_text));
-    ql_scroll.set_min_content_height(90);
+    ql_scroll.set_min_content_height(80);
     ql_scroll.set_propagate_natural_height(true);
+
+    let snippet_text = gtk4::TextView::new();
+    snippet_text.set_wrap_mode(gtk4::WrapMode::WordChar);
+    snippet_text.set_hexpand(true);
+    let snippet_initial: Vec<String> = settings.snippets.iter().map(snippet_to_line).collect();
+    snippet_text.buffer().set_text(&snippet_initial.join("\n"));
+    let snippet_scroll = gtk4::ScrolledWindow::new();
+    snippet_scroll.set_child(Some(&snippet_text));
+    snippet_scroll.set_min_content_height(70);
+    snippet_scroll.set_propagate_natural_height(true);
+
+    let clipboard_enabled_check =
+        gtk4::CheckButton::with_label("Save local clipboard history (opt-in, text only)");
+    clipboard_enabled_check.set_active(settings.clipboard_history_enabled);
+    let clipboard_paused_check = gtk4::CheckButton::with_label("Pause clipboard capture");
+    clipboard_paused_check.set_active(settings.clipboard_history_paused);
+    let clipboard_exclusions_text = gtk4::TextView::new();
+    clipboard_exclusions_text.set_wrap_mode(gtk4::WrapMode::WordChar);
+    clipboard_exclusions_text.set_hexpand(true);
+    clipboard_exclusions_text
+        .buffer()
+        .set_text(&settings.clipboard_exclusions.join("\n"));
+    let clipboard_exclusions_scroll = gtk4::ScrolledWindow::new();
+    clipboard_exclusions_scroll.set_child(Some(&clipboard_exclusions_text));
+    clipboard_exclusions_scroll.set_min_content_height(48);
+    clipboard_exclusions_scroll.set_propagate_natural_height(true);
+    let clipboard_status = gtk4::Label::new(Some(""));
+    clipboard_status.set_xalign(0.0);
+    clipboard_status.set_wrap(true);
+    clipboard_status.add_css_class("dim-label");
+    let clipboard_search = gtk4::Entry::new();
+    clipboard_search.set_placeholder_text(Some("Search local clipboard history"));
+    clipboard_search.update_property(&[gtk4::accessible::Property::Label(
+        "Search local clipboard history",
+    )]);
+    let clipboard_clear_btn = gtk4::Button::with_label("Clear clipboard history");
+    let clipboard_summary = gtk4::Label::new(Some(""));
+    clipboard_summary.set_xalign(0.0);
+    clipboard_summary.set_wrap(true);
+    clipboard_summary.add_css_class("dim-label");
+    let clipboard_list = gtk4::ListBox::new();
+    clipboard_list.set_selection_mode(gtk4::SelectionMode::None);
+    clipboard_list.set_can_focus(false);
+    clipboard_list.update_property(&[gtk4::accessible::Property::Label(
+        "Local clipboard history entries",
+    )]);
+    let clipboard_list_scroll = gtk4::ScrolledWindow::new();
+    clipboard_list_scroll.set_child(Some(&clipboard_list));
+    clipboard_list_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    clipboard_list_scroll.set_min_content_height(150);
+    clipboard_list_scroll.set_propagate_natural_height(true);
+    let clipboard_capture_btn = gtk4::Button::with_label("Capture current clipboard");
+    clipboard_capture_btn.update_property(&[gtk4::accessible::Property::Label(
+        "Capture current clipboard while Keyriven is focused",
+    )]);
 
     let shortcut_status = gtk4::Label::new(Some(&initial_shortcut_status));
     shortcut_status.set_xalign(0.0);
@@ -2197,27 +3010,58 @@ fn open_settings(st: &Rc<RefCell<Launcher>>) {
     add_row("AI base URL", base_entry.upcast_ref());
     add_row("AI model", model_entry.upcast_ref());
     add_row("Quicklinks", ql_scroll.upcast_ref());
+    add_row("Snippets", snippet_scroll.upcast_ref());
     add_row("Toggle shortcut", shortcut_row.upcast_ref());
     add_row("Start on login", autostart_check.upcast_ref());
-    content.append(&grid);
+    body.append(&grid);
+
+    let clipboard_heading = gtk4::Label::new(Some("Local clipboard history (opt-in)"));
+    clipboard_heading.set_xalign(0.0);
+    clipboard_heading.add_css_class("keyriven-help-title");
+    body.append(&clipboard_heading);
+    body.append(&clipboard_enabled_check);
+    body.append(&clipboard_paused_check);
+    let clipboard_note = gtk4::Label::new(Some(
+        "Text only, stored locally under your state directory; never uploaded or logged.          Auto-removed after 7 days unless pinned; bounded to 100 entries, 64 KiB per entry and 1 MiB total.          Sensitive platform markers and the exclusions below (one per line, case-insensitive substring) are skipped.          On GNOME Wayland background capture is unavailable: use Capture current clipboard while Keyriven is focused. \n\
+         Limitations: password managers that do not mark the clipboard as sensitive cannot be detected; pause capture when copying secrets.",
+    ));
+    clipboard_note.set_xalign(0.0);
+    clipboard_note.set_wrap(true);
+    clipboard_note.add_css_class("dim-label");
+    body.append(&clipboard_note);
+    let exclusions_label = gtk4::Label::new(Some("Clipboard exclusions (one substring per line)"));
+    exclusions_label.set_xalign(0.0);
+    body.append(&exclusions_label);
+    body.append(&clipboard_exclusions_scroll);
+    let capture_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    capture_row.append(&clipboard_capture_btn);
+    body.append(&capture_row);
+    body.append(&clipboard_status);
+    let manager_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    clipboard_search.set_hexpand(true);
+    manager_row.append(&clipboard_search);
+    manager_row.append(&clipboard_clear_btn);
+    body.append(&manager_row);
+    body.append(&clipboard_summary);
+    body.append(&clipboard_list_scroll);
 
     let hint = gtk4::Label::new(Some(
-        "Quicklinks: one per line as  Label | https://example.com\n\
+        "Quicklinks: one per line as  Label | https://example.com  or  Label | URL | alias (e.g. | gh).\n\
+         Snippets: one per line as  name | text ; use \\n for newlines and {date} for today's date. Enter or !name copies the expanded text locally.\n\
          AI key: set KEYRIVEN_AI_API_KEY in the environment — it is never stored here or logged.\n\
-         AI base URL/model can also be set with KEYRIVEN_AI_BASE_URL / KEYRIVEN_AI_MODEL.\n\n\
-         Toggle shortcut: managed as a GNOME custom keybinding on Ubuntu GNOME. Occupied built-in, custom and input-method shortcuts are never overwritten; changes are verified before being reported. Start on login uses the standard XDG autostart entry (keyriven.desktop). Manual instructions are in docs/desktop.md or scripts/setup-shortcut.sh.",
+         Toggle shortcut: managed as a GNOME custom keybinding on Ubuntu GNOME; occupied shortcuts are never overwritten and changes are verified. Start on login uses the standard XDG autostart entry. Save clipboard settings before using Capture current clipboard.",
     ));
     hint.set_xalign(0.0);
     hint.set_wrap(true);
     hint.add_css_class("dim-label");
-    content.append(&hint);
+    body.append(&hint);
 
     let warning = gtk4::Label::new(None);
     warning.set_xalign(0.0);
     warning.set_wrap(true);
     warning.add_css_class("error");
     warning.set_visible(false);
-    content.append(&warning);
+    body.append(&warning);
 
     {
         let st_btn = st.clone();
@@ -2257,6 +3101,110 @@ fn open_settings(st: &Rc<RefCell<Launcher>>) {
             }
         });
     }
+
+    {
+        let st_cb = st.clone();
+        let list_cb = clipboard_list.clone();
+        let status_cb = clipboard_status.clone();
+        let summary_cb = clipboard_summary.clone();
+        clipboard_search.connect_changed(move |entry| {
+            refresh_clipboard_manager(&st_cb, &list_cb, entry, &status_cb, &summary_cb);
+        });
+    }
+    {
+        let st_cb = st.clone();
+        let status_cb = clipboard_status.clone();
+        let list_outer = clipboard_list.clone();
+        let search_outer = clipboard_search.clone();
+        let summary_outer = clipboard_summary.clone();
+        clipboard_capture_btn.connect_clicked(move |_| {
+            let clip = {
+                let l = st_cb.borrow();
+                gtk4::prelude::RootExt::display(&l.window).clipboard()
+            };
+            let st_done = st_cb.clone();
+            let list_done = list_outer.clone();
+            let search_done = search_outer.clone();
+            let status_done = status_cb.clone();
+            let summary_done = summary_outer.clone();
+            let done: ClipboardDone = Rc::new(move |result| {
+                match &result {
+                    Ok(message) | Err(message) => status_done.set_text(message),
+                }
+                refresh_clipboard_manager(
+                    &st_done,
+                    &list_done,
+                    &search_done,
+                    &status_done,
+                    &summary_done,
+                );
+            });
+            capture_clipboard_from(st_cb.clone(), clip, "manual", Some(done));
+        });
+    }
+    {
+        let st_cb = st.clone();
+        let list_cb = clipboard_list.clone();
+        let search_cb = clipboard_search.clone();
+        let status_cb = clipboard_status.clone();
+        let summary_cb = clipboard_summary.clone();
+        let window_cb = window.clone();
+        clipboard_clear_btn.connect_clicked(move |_| {
+            let confirm = gtk4::Dialog::new();
+            confirm.set_transient_for(Some(&window_cb));
+            confirm.set_modal(true);
+            confirm.set_title(Some("Clear clipboard history"));
+            let area = confirm.content_area();
+            area.set_margin_start(16);
+            area.set_margin_end(16);
+            area.set_margin_top(14);
+            area.set_margin_bottom(14);
+            let label = gtk4::Label::new(Some(
+                "Clear all saved clipboard history, including pinned entries? This cannot be undone.",
+            ));
+            label.set_wrap(true);
+            label.set_max_width_chars(48);
+            area.append(&label);
+            confirm.add_button("Cancel", gtk4::ResponseType::Cancel);
+            confirm.add_button("Clear", gtk4::ResponseType::Ok);
+            let st_confirm = st_cb.clone();
+            let list_confirm = list_cb.clone();
+            let search_confirm = search_cb.clone();
+            let status_confirm = status_cb.clone();
+            let summary_confirm = summary_cb.clone();
+            confirm.connect_response(move |d, response| {
+                if response == gtk4::ResponseType::Ok {
+                    let result = { st_confirm.borrow_mut().clipboard.clear() };
+                    status_confirm.set_text(match result {
+                        Ok(count) => {
+                            if count == 0 {
+                                "Clipboard history was already empty."
+                            } else {
+                                "Cleared saved clipboard history."
+                            }
+                        }
+                        Err(_) => "Could not clear clipboard history.",
+                    });
+                    refresh_clipboard_manager(
+                        &st_confirm,
+                        &list_confirm,
+                        &search_confirm,
+                        &status_confirm,
+                        &summary_confirm,
+                    );
+                }
+                d.close();
+            });
+            confirm.present();
+        });
+    }
+    refresh_clipboard_manager(
+        st,
+        &clipboard_list,
+        &clipboard_search,
+        &clipboard_status,
+        &clipboard_summary,
+    );
 
     dialog.add_button("Cancel", gtk4::ResponseType::Cancel);
     dialog.add_button("Save", gtk4::ResponseType::Ok);
@@ -2301,6 +3249,71 @@ fn open_settings(st: &Rc<RefCell<Launcher>>) {
             warning2.set_visible(true);
             return; // keep dialog open
         }
+        let sn_buf = snippet_text.buffer();
+        let (sn_start, sn_end) = sn_buf.bounds();
+        let sn_raw = sn_buf.text(&sn_start, &sn_end, false).to_string();
+        let mut snippets = Vec::new();
+        for line in sn_raw.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            match parse_snippet_line(line) {
+                Ok(snippet) => {
+                    if snippets.len() >= crate::snippets::MAX_SNIPPETS {
+                        warning2.set_text("Too many snippets (maximum 200).");
+                        warning2.set_visible(true);
+                        return;
+                    }
+                    if snippets
+                        .iter()
+                        .any(|existing: &crate::snippets::Snippet| existing.name == snippet.name)
+                    {
+                        warning2.set_text(&format!(
+                            "Snippet name '{}' is used more than once.",
+                            snippet.name
+                        ));
+                        warning2.set_visible(true);
+                        return;
+                    }
+                    snippets.push(snippet);
+                }
+                Err(e) => {
+                    warning2.set_text(&format!("Snippet not saved: {e}"));
+                    warning2.set_visible(true);
+                    return;
+                }
+            }
+        }
+        let excl_buf = clipboard_exclusions_text.buffer();
+        let (ex_start, ex_end) = excl_buf.bounds();
+        let excl_raw = excl_buf.text(&ex_start, &ex_end, false).to_string();
+        let mut clipboard_exclusions: Vec<String> = Vec::new();
+        for line in excl_raw.lines() {
+            let item = line.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if item.len() > 256 || item.chars().any(|c| c.is_control()) {
+                warning2
+                    .set_text("Clipboard exclusion is too long or contains control characters.");
+                warning2.set_visible(true);
+                return;
+            }
+            if !clipboard_exclusions
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(item))
+            {
+                if clipboard_exclusions.len() >= 32 {
+                    warning2.set_text("Too many clipboard exclusions (maximum 32).");
+                    warning2.set_visible(true);
+                    return;
+                }
+                clipboard_exclusions.push(item.to_string());
+            }
+        }
+        let clipboard_enabled = clipboard_enabled_check.is_active();
+        let clipboard_paused = clipboard_paused_check.is_active();
         let base = base_entry.text().to_string();
         let model = model_entry.text().to_string();
         if base.trim().is_empty() || model.trim().is_empty() {
@@ -2314,6 +3327,7 @@ fn open_settings(st: &Rc<RefCell<Launcher>>) {
             shortcut_enabled,
             shortcut_binding,
             autostart_enabled,
+            favorites,
         ) = {
             let l = st2.borrow();
             (
@@ -2322,6 +3336,7 @@ fn open_settings(st: &Rc<RefCell<Launcher>>) {
                 l.settings.shortcut_enabled,
                 l.settings.shortcut_binding.clone(),
                 l.settings.autostart_enabled,
+                l.settings.favorites.clone(),
             )
         };
         let new_settings = Settings {
@@ -2330,6 +3345,11 @@ fn open_settings(st: &Rc<RefCell<Launcher>>) {
             ai_base_url: base.trim().to_string(),
             ai_model: model.trim().to_string(),
             quicklinks,
+            snippets,
+            favorites,
+            clipboard_history_enabled: clipboard_enabled,
+            clipboard_history_paused: clipboard_paused,
+            clipboard_exclusions,
             first_launch_complete,
             welcome_done,
             shortcut_enabled,

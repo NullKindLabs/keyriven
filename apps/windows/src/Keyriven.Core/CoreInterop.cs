@@ -95,6 +95,51 @@ internal static class CoreInterop
         uint status,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string responseBody);
 
+    [DllImport(LibraryName, EntryPoint = "keyriven_core_personalization_get", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr keyriven_core_personalization_get(IntPtr core);
+
+    [DllImport(LibraryName, EntryPoint = "keyriven_core_personalization_set", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr keyriven_core_personalization_set(
+        IntPtr core,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string json);
+
+    [DllImport(LibraryName, EntryPoint = "keyriven_core_favorite_toggle", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr keyriven_core_favorite_toggle(
+        IntPtr core,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string kind,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string key);
+
+    [DllImport(LibraryName, EntryPoint = "keyriven_core_context_actions", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr keyriven_core_context_actions(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string requestJson);
+
+    [DllImport(LibraryName, EntryPoint = "keyriven_core_clipboard_record", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr keyriven_core_clipboard_record(
+        IntPtr core,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string text,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string source,
+        int sensitive,
+        ulong nowEpochSecs);
+
+    [DllImport(LibraryName, EntryPoint = "keyriven_core_clipboard_list", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr keyriven_core_clipboard_list(
+        IntPtr core,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string queryJson);
+
+    [DllImport(LibraryName, EntryPoint = "keyriven_core_clipboard_pin", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr keyriven_core_clipboard_pin(
+        IntPtr core,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string id,
+        int pinned);
+
+    [DllImport(LibraryName, EntryPoint = "keyriven_core_clipboard_delete", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr keyriven_core_clipboard_delete(
+        IntPtr core,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string id);
+
+    [DllImport(LibraryName, EntryPoint = "keyriven_core_clipboard_clear", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr keyriven_core_clipboard_clear(IntPtr core);
+
     [DllImport(LibraryName, EntryPoint = "keyriven_core_string_free", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     internal static extern void keyriven_core_string_free(IntPtr value);
 }

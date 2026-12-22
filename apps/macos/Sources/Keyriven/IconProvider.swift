@@ -27,6 +27,24 @@ final class IconProvider {
             .withSymbolConfiguration(configuration)
     }()
 
+    private lazy var snippetImage: NSImage? = {
+        let configuration = NSImage.SymbolConfiguration(pointSize: 17, weight: .medium)
+        return NSImage(systemSymbolName: "text.badge.plus", accessibilityDescription: "Snippet")?
+            .withSymbolConfiguration(configuration)
+    }()
+
+    private lazy var quicklinkImage: NSImage? = {
+        let configuration = NSImage.SymbolConfiguration(pointSize: 17, weight: .medium)
+        return NSImage(systemSymbolName: "link", accessibilityDescription: "Quicklink")?
+            .withSymbolConfiguration(configuration)
+    }()
+
+    private lazy var clipboardImage: NSImage? = {
+        let configuration = NSImage.SymbolConfiguration(pointSize: 17, weight: .medium)
+        return NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: "Clipboard")?
+            .withSymbolConfiguration(configuration)
+    }()
+
     private lazy var aiImage: NSImage? = {
         let configuration = NSImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
         return NSImage(systemSymbolName: "questionmark.circle", accessibilityDescription: "AI")?
@@ -41,6 +59,12 @@ final class IconProvider {
             return aiImage
         case .hint:
             return hintImage
+        case .snippet:
+            return snippetImage
+        case .quicklink:
+            return quicklinkImage
+        case .clipboard:
+            return clipboardImage
         case .app, .file:
             return fileSystemIcon(for: result)
         }

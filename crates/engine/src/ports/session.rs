@@ -1,6 +1,12 @@
 use crate::calculator;
 use crate::fuzzy;
+use crate::ports::actions::{context_actions, ContextAction};
+use crate::ports::clipboard::{clipboard_path_for, ClipboardStore, RecordOutcome};
 use crate::ports::model::*;
+use crate::ports::personal::{
+    expand_snippet, load_personalization, normalize_alias, save_personalization, snippet_preview,
+    utc_date_from_epoch, validate_personalization, Personalization, Quicklink, Snippet,
+};
 use crate::ports::usage::UsageStore;
 use crate::util::truncate_text;
 use std::collections::HashSet;
@@ -151,16 +157,133 @@ pub struct LauncherSession {
     apps: Vec<AppCandidate>,
     indexed_files: Vec<FileCandidate>,
     usage: UsageStore,
+    usage_path: Option<PathBuf>,
+    personal: Personalization,
+    clipboard: ClipboardStore,
 }
 
 impl LauncherSession {
     pub fn new(usage_path: Option<PathBuf>) -> Self {
-        let (usage, _diagnostic) = UsageStore::load(usage_path);
+        let (usage, _diagnostic) = UsageStore::load(usage_path.clone());
+        let (personal, _personal_diagnostic) = load_personalization(usage_path.as_deref());
+        let clipboard_path = usage_path.as_deref().map(clipboard_path_for);
+        let (clipboard, _clipboard_diagnostic) = ClipboardStore::load(clipboard_path);
         Self {
             apps: Vec::new(),
             indexed_files: Vec::new(),
             usage,
+            usage_path,
+            personal,
+            clipboard,
         }
+    }
+
+    pub fn personalization(&self) -> &Personalization {
+        &self.personal
+    }
+
+    pub fn set_personalization(
+        &mut self,
+        data: Personalization,
+    ) -> Result<Personalization, String> {
+        let validated = validate_personalization(data)?;
+        save_personalization(self.usage_path.as_deref(), &validated)?;
+        self.personal = validated.clone();
+        Ok(validated)
+    }
+
+    pub fn toggle_favorite(
+        &mut self,
+        kind: &str,
+        key: &str,
+    ) -> Result<(bool, Personalization), String> {
+        let mut updated = self.personal.clone();
+        let favorited = updated.toggle_favorite(kind, key)?;
+        save_personalization(self.usage_path.as_deref(), &updated)?;
+        self.personal = updated.clone();
+        Ok((favorited, updated))
+    }
+
+    pub fn clipboard(&self) -> &ClipboardStore {
+        &self.clipboard
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn clipboard_record(
+        &mut self,
+        text: &str,
+        source: &str,
+        sensitive: bool,
+        now: u64,
+    ) -> RecordOutcome {
+        self.clipboard.record(
+            text,
+            source,
+            sensitive,
+            self.personal.clipboard_enabled,
+            self.personal.clipboard_paused,
+            &self.personal.clipboard_exclusions,
+            now,
+        )
+    }
+
+    pub fn clipboard_pin(&mut self, id: &str, pinned: bool, now: u64) -> Result<(), String> {
+        self.clipboard.set_pinned(id, pinned, now)
+    }
+
+    pub fn clipboard_delete(&mut self, id: &str) -> Result<bool, String> {
+        self.clipboard.delete(id)
+    }
+
+    pub fn clipboard_clear(&mut self) -> Result<usize, String> {
+        self.clipboard.clear()
+    }
+
+    pub fn clipboard_list_json(&mut self, query: &str, now: u64) -> String {
+        let _ = self.clipboard.prune(now);
+        let entries = self.clipboard.visible_entries(query, now);
+        let entries_json: Vec<serde_json::Value> = entries
+            .into_iter()
+            .map(|entry| {
+                serde_json::json!({
+                    "id": entry.id,
+                    "text": entry.text,
+                    "pinned": entry.pinned,
+                    "createdAt": entry.created_at,
+                    "source": entry.source,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "ok": true,
+            "enabled": self.personal.clipboard_enabled,
+            "paused": self.personal.clipboard_paused,
+            "entries": entries_json,
+            "totalBytes": self.clipboard.total_bytes(),
+            "maxEntries": crate::ports::clipboard::MAX_CLIPBOARD_ENTRIES,
+            "maxItemBytes": crate::ports::clipboard::MAX_CLIPBOARD_ITEM_BYTES,
+            "maxTotalBytes": crate::ports::clipboard::MAX_CLIPBOARD_TOTAL_BYTES,
+            "retentionDays": crate::ports::clipboard::CLIPBOARD_RETENTION_SECS / 86_400,
+        })
+        .to_string()
+    }
+
+    pub fn context_actions_json(&self, request_json: &str) -> String {
+        let parsed: serde_json::Value = match serde_json::from_str(request_json) {
+            Ok(value) => value,
+            Err(_) => {
+                return serde_json::json!({"ok": false, "error": "Invalid context action request"})
+                    .to_string()
+            }
+        };
+        let kind = parsed.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        let action = parsed.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let favorite = parsed
+            .get("favorite")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let actions: Vec<ContextAction> = context_actions(kind, action, favorite);
+        serde_json::json!({"ok": true, "actions": actions}).to_string()
     }
 
     pub fn app_count(&self) -> usize {
@@ -229,6 +352,7 @@ impl LauncherSession {
         } else {
             request.now
         };
+        let date = normalize_date(&request.date, now);
         let limit = request.max_results.clamp(1, MAX_RESULTS_CAP);
         let query = request.query.trim();
         if query.len() > 32_768 {
@@ -246,7 +370,7 @@ impl LauncherSession {
         let files_ready = request.files_ready;
 
         if query.is_empty() {
-            let mut results = self.rank_apps_empty(now, limit);
+            let mut results = self.rank_apps_empty(now, &date, limit);
             if results.is_empty() {
                 results.push(hint(
                     "indexing-apps",
@@ -366,15 +490,24 @@ impl LauncherSession {
             };
         }
 
+        if let Some(rest) = query.strip_prefix('!') {
+            return self.search_snippets(query, rest, &date, limit);
+        }
+
+        if let Some(rest) = query.strip_prefix('~') {
+            return self.search_clipboard(query, rest, now, limit);
+        }
+
         let mut results = self.rank_apps(query, now, limit);
+        results.extend(self.rank_quicklinks(query, limit));
         if files_ready {
             // Rank files even when apps already fill the page: a strong file
             // match may legitimately outrank the weakest app result.
             let file_results = self.rank_files(query, &files, now, limit);
             results.extend(file_results);
-            results.sort_by(compare_results);
-            results.truncate(limit);
         }
+        results.sort_by(compare_results);
+        results.truncate(limit);
         if results.is_empty() {
             results.push(if files_ready {
                 hint(
@@ -398,6 +531,203 @@ impl LauncherSession {
             files_ready,
             error: None,
         }
+    }
+
+    fn search_snippets(&self, query: &str, rest: &str, date: &str, limit: usize) -> SearchResponse {
+        let needle = rest.trim().to_ascii_lowercase();
+        let mut scored: Vec<(i64, &Snippet)> = Vec::new();
+        for snippet in &self.personal.snippets {
+            let favorite = self.personal.is_favorite("snippet", &snippet.name);
+            let boost = if favorite { 20 } else { 0 };
+            if needle.is_empty() {
+                scored.push((boost, snippet));
+                continue;
+            }
+            let match_score = if snippet.name == needle {
+                300
+            } else if snippet.name.starts_with(&needle) {
+                240
+            } else {
+                match fuzzy::score_terms(&needle, &snippet.name) {
+                    Some(score) => score + 150,
+                    None => continue,
+                }
+            };
+            scored.push((match_score + boost, snippet));
+        }
+        if scored.is_empty() {
+            let hint_row = if self.personal.snippets.is_empty() && needle.is_empty() {
+                hint(
+                    "no-snippets",
+                    "No snippets yet",
+                    "Add snippets in Settings as  name | text  (use {date} for today's date).",
+                )
+            } else {
+                hint(
+                    "no-snippet-match",
+                    "No matching snippet",
+                    "Use !name, or add snippets in Settings.",
+                )
+            };
+            return hint_response(MODE_SNIPPET, query, hint_row);
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        scored.truncate(limit);
+        let results = scored
+            .into_iter()
+            .map(|(score, snippet)| self.snippet_result(snippet, date, score))
+            .collect();
+        SearchResponse {
+            mode: MODE_SNIPPET.to_string(),
+            query: query.to_string(),
+            results,
+            file_query: None,
+            files_ready: true,
+            error: None,
+        }
+    }
+
+    fn search_clipboard(&self, query: &str, rest: &str, now: u64, limit: usize) -> SearchResponse {
+        if !self.personal.clipboard_enabled {
+            return hint_response(
+                MODE_CLIPBOARD,
+                query,
+                hint(
+                    "clipboard-off",
+                    "Clipboard history is off",
+                    "Enable local text-only clipboard history in Settings.",
+                ),
+            );
+        }
+        let results = self.clipboard.search_results(rest.trim(), now, limit);
+        if results.is_empty() {
+            return hint_response(
+                MODE_CLIPBOARD,
+                query,
+                hint(
+                    "clipboard-empty",
+                    "No clipboard history matches",
+                    self.clipboard_empty_hint(),
+                ),
+            );
+        }
+        SearchResponse {
+            mode: MODE_CLIPBOARD.to_string(),
+            query: query.to_string(),
+            results,
+            file_query: None,
+            files_ready: true,
+            error: None,
+        }
+    }
+
+    fn clipboard_empty_hint(&self) -> &'static str {
+        if self.personal.clipboard_paused {
+            "Capture is paused; existing entries remain searchable."
+        } else {
+            "Copy text while Keyriven is running, or capture text explicitly in Settings."
+        }
+    }
+
+    fn snippet_result(&self, snippet: &Snippet, date: &str, score: i64) -> LaunchResult {
+        let rendered = expand_snippet(&snippet.text, date);
+        let preview = snippet_preview(&rendered, 180);
+        LaunchResult {
+            id: format!("snippet:{}", snippet.name),
+            kind: KIND_SNIPPET.to_string(),
+            title: format!("!{}", snippet.name),
+            subtitle: clean_text(&format!("Snippet · {preview}"), MAX_SUBTITLE_BYTES),
+            action: ACTION_COPY.to_string(),
+            value: rendered,
+            icon_ref: "symbol:text.badge".to_string(),
+            score,
+            actionable: true,
+        }
+    }
+
+    fn is_favorite_app(&self, app: &AppCandidate) -> bool {
+        self.personal.is_favorite("app", app_identifier(app))
+            || self.personal.is_favorite("app", &app.id)
+    }
+
+    fn is_favorite_quicklink(&self, quicklink: &Quicklink) -> bool {
+        self.personal.is_favorite("quicklink", &quicklink.url)
+            || self.personal.is_favorite("quicklink", &quicklink.label)
+    }
+
+    fn quicklink_result(&self, quicklink: &Quicklink, score: i64) -> LaunchResult {
+        let subtitle = if quicklink.alias.is_empty() {
+            quicklink.url.clone()
+        } else {
+            format!("{} · alias {}", quicklink.url, quicklink.alias)
+        };
+        LaunchResult {
+            id: format!("quicklink:{}", quicklink.url),
+            kind: KIND_QUICKLINK.to_string(),
+            title: clean_text(&quicklink.label, MAX_TITLE_BYTES),
+            subtitle: clean_text(&subtitle, MAX_SUBTITLE_BYTES),
+            action: ACTION_OPEN_URL.to_string(),
+            value: quicklink.url.clone(),
+            icon_ref: "symbol:link".to_string(),
+            score,
+            actionable: true,
+        }
+    }
+
+    fn score_quicklink(query: &str, quicklink: &Quicklink) -> Option<i64> {
+        let query = query.trim();
+        if query.is_empty() {
+            return None;
+        }
+        let lower = query.to_lowercase();
+        let mut best: Option<i64> = None;
+        let mut consider = |score: i64| {
+            if best.is_none_or(|current| score > current) {
+                best = Some(score);
+            }
+        };
+        if !quicklink.alias.is_empty() {
+            let alias = normalize_alias(&quicklink.alias);
+            if alias == lower {
+                consider(360);
+            } else if alias.starts_with(&lower) {
+                consider(260);
+            } else if let Some(score) = fuzzy::score_terms(query, &quicklink.alias) {
+                consider(score + 160);
+            }
+        }
+        if let Some(score) = fuzzy::score_terms(query, &quicklink.label) {
+            consider(score + 90);
+        }
+        if let Some(score) = fuzzy::score_terms(query, &quicklink.url) {
+            consider(score + 20);
+        }
+        best
+    }
+
+    fn rank_quicklinks(&self, query: &str, limit: usize) -> Vec<LaunchResult> {
+        let mut scored: Vec<(i64, &Quicklink)> = Vec::new();
+        for quicklink in &self.personal.quicklinks {
+            let Some(score) = Self::score_quicklink(query, quicklink) else {
+                continue;
+            };
+            let favorite_boost = if self.is_favorite_quicklink(quicklink) {
+                30
+            } else {
+                0
+            };
+            scored.push((score + favorite_boost, quicklink));
+        }
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| lower_key(&a.1.label).cmp(&lower_key(&b.1.label)))
+                .then_with(|| a.1.url.cmp(&b.1.url))
+        });
+        scored.truncate(limit);
+        scored
+            .into_iter()
+            .map(|(score, quicklink)| self.quicklink_result(quicklink, score))
+            .collect()
     }
 
     fn search_calculator(&self, query: &str, expression: &str) -> SearchResponse {
@@ -472,33 +802,57 @@ impl LauncherSession {
         }
     }
 
-    fn rank_apps_empty(&self, now: u64, limit: usize) -> Vec<LaunchResult> {
-        let mut scored: Vec<(i64, &AppCandidate)> = self
+    fn rank_apps_empty(&self, now: u64, date: &str, limit: usize) -> Vec<LaunchResult> {
+        let mut scored: Vec<(bool, i64, &AppCandidate)> = self
             .apps
             .iter()
-            .map(|app| (self.usage.boost(KIND_APP, app_identifier(app), now), app))
+            .map(|app| {
+                (
+                    self.is_favorite_app(app),
+                    self.usage.boost(KIND_APP, app_identifier(app), now),
+                    app,
+                )
+            })
             .collect();
         scored.sort_by(|a, b| {
             b.0.cmp(&a.0)
-                .then_with(|| lower_key(&a.1.name).cmp(&lower_key(&b.1.name)))
-                .then_with(|| a.1.id.cmp(&b.1.id))
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| lower_key(&a.2.name).cmp(&lower_key(&b.2.name)))
+                .then_with(|| a.2.id.cmp(&b.2.id))
         });
-        // Keep the built-in Monitor command visible exactly once as the second
-        // actionable row on an empty launcher. Typed queries use normal ranking
-        // without pinning.
-        if let Some(index) = scored
-            .iter()
-            .position(|(_, app)| app.id == crate::ports::model::MONITOR_COMMAND_ID)
-        {
-            let monitor = scored.remove(index);
-            let insert_at = usize::min(1, scored.len());
-            scored.insert(insert_at, monitor);
+
+        let mut results: Vec<LaunchResult> = Vec::new();
+        for (favorite, score, app) in &scored {
+            if *favorite {
+                results.push(self.app_result(app, *score));
+            }
         }
-        scored.truncate(limit);
-        scored
-            .into_iter()
-            .map(|(score, app)| self.app_result(app, score))
-            .collect()
+        for quicklink in &self.personal.quicklinks {
+            if self.is_favorite_quicklink(quicklink) {
+                results.push(self.quicklink_result(quicklink, 0));
+            }
+        }
+        for snippet in &self.personal.snippets {
+            if self.personal.is_favorite("snippet", &snippet.name) {
+                results.push(self.snippet_result(snippet, date, 0));
+            }
+        }
+        for (favorite, score, app) in &scored {
+            if !*favorite {
+                results.push(self.app_result(app, *score));
+            }
+        }
+
+        // Keep the built-in Monitor command visible exactly once as the second
+        // actionable row on an empty launcher, even alongside favorites.
+        let monitor_id = format!("app:{}", crate::ports::model::MONITOR_COMMAND_ID);
+        if let Some(index) = results.iter().position(|result| result.id == monitor_id) {
+            let monitor = results.remove(index);
+            let insert_at = usize::min(1, results.len());
+            results.insert(insert_at, monitor);
+        }
+        results.truncate(limit);
+        results
     }
 
     fn rank_apps(&self, query: &str, now: u64, limit: usize) -> Vec<LaunchResult> {
@@ -507,7 +861,9 @@ impl LauncherSession {
             let Some(base) = Self::app_score(query, app) else {
                 continue;
             };
-            let score = base + self.usage.boost(KIND_APP, app_identifier(app), now);
+            let favorite_boost = if self.is_favorite_app(app) { 40 } else { 0 };
+            let score =
+                base + self.usage.boost(KIND_APP, app_identifier(app), now) + favorite_boost;
             scored.push((score, app));
         }
         scored.sort_by(|a, b| {
@@ -570,6 +926,23 @@ impl LauncherSession {
     }
 }
 
+fn normalize_date(raw: &str, now: u64) -> String {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let valid = bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit());
+    if valid {
+        trimmed.to_string()
+    } else {
+        utc_date_from_epoch(now)
+    }
+}
+
 fn compare_results(a: &LaunchResult, b: &LaunchResult) -> std::cmp::Ordering {
     b.score
         .cmp(&a.score)
@@ -622,6 +995,7 @@ mod tests {
             use_indexed_files: false,
             max_results: 6,
             now: 1_760_000_000,
+            date: String::new(),
         }
     }
 
@@ -905,5 +1279,191 @@ mod tests {
         assert_eq!(limited.mode, MODE_HINT);
         assert_eq!(limited.results.len(), 1);
         assert!(!limited.results[0].actionable);
+    }
+
+    fn temp_session(name: &str) -> (LauncherSession, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "keyriven-session-{}-{}-{}",
+            name,
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let usage = dir.join("usage.json");
+        (LauncherSession::new(Some(usage)), dir)
+    }
+
+    #[test]
+    fn favorites_aliases_and_snippets_route_and_persist_locally() {
+        let (mut session, dir) = temp_session("personal");
+        let monitor_id = crate::ports::model::MONITOR_COMMAND_ID;
+        session.set_catalog(vec![
+            app("com.apple.Safari", "Safari", &["browser"]),
+            AppCandidate {
+                id: monitor_id.to_string(),
+                name: "Keyriven Monitor".to_string(),
+                subtitle: "Command".to_string(),
+                keywords: vec!["monitor".to_string()],
+                icon_ref: "symbol:waveform.path.ecg".to_string(),
+                launch_target: String::new(),
+            },
+            app("com.apple.Notes", "Notes", &["memo"]),
+        ]);
+        session
+            .set_personalization(Personalization {
+                favorites: vec![
+                    crate::ports::personal::Favorite {
+                        kind: "app".to_string(),
+                        key: "/Applications/Safari.app".to_string(),
+                    },
+                    crate::ports::personal::Favorite {
+                        kind: "quicklink".to_string(),
+                        key: "https://github.com".to_string(),
+                    },
+                    crate::ports::personal::Favorite {
+                        kind: "snippet".to_string(),
+                        key: "sig".to_string(),
+                    },
+                ],
+                quicklinks: vec![Quicklink {
+                    label: "GitHub".to_string(),
+                    url: "https://github.com".to_string(),
+                    alias: "gh".to_string(),
+                }],
+                snippets: vec![Snippet {
+                    name: "sig".to_string(),
+                    text: "Regards, Prakhar {date}".to_string(),
+                }],
+                clipboard_enabled: false,
+                clipboard_paused: false,
+                clipboard_exclusions: vec!["secret-marker".to_string()],
+            })
+            .unwrap();
+
+        // Empty palette lists favorites first and preserves Monitor's second slot.
+        let empty = session.search(request("", vec![], true));
+        assert_eq!(empty.results[0].kind, KIND_APP);
+        assert_eq!(empty.results[0].title, "Safari");
+        assert_eq!(empty.results[1].id, format!("app:{monitor_id}"));
+        assert_eq!(empty.results[1].title, "Keyriven Monitor");
+        assert_eq!(
+            empty
+                .results
+                .iter()
+                .filter(|row| row.id == format!("app:{monitor_id}"))
+                .count(),
+            1
+        );
+        assert!(empty
+            .results
+            .iter()
+            .any(|row| row.kind == KIND_QUICKLINK && row.title == "GitHub"));
+        assert!(empty
+            .results
+            .iter()
+            .any(|row| row.kind == KIND_SNIPPET && row.title == "!sig"));
+
+        // Quicklink alias `gh` resolves to the configured URL; aliases/fuzzy match.
+        let alias = session.search(request("gh", vec![], true));
+        assert_eq!(alias.results[0].kind, KIND_QUICKLINK);
+        assert_eq!(alias.results[0].title, "GitHub");
+        assert_eq!(alias.results[0].action, ACTION_OPEN_URL);
+        assert_eq!(alias.results[0].value, "https://github.com");
+
+        // `!sig` expands {date}, never runs a shell or touches files.
+        let mut snippet_req = request("!sig", vec![], true);
+        snippet_req.date = "2026-12-22".to_string();
+        let snippet = session.search(snippet_req);
+        assert_eq!(snippet.mode, MODE_SNIPPET);
+        assert_eq!(snippet.results.len(), 1);
+        assert_eq!(snippet.results[0].kind, KIND_SNIPPET);
+        assert_eq!(snippet.results[0].action, ACTION_COPY);
+        assert_eq!(snippet.results[0].value, "Regards, Prakhar 2026-12-22");
+        assert!(snippet.file_query.is_none());
+
+        let bare = session.search(request("!", vec![], true));
+        assert_eq!(bare.mode, MODE_SNIPPET);
+        assert_eq!(bare.results.len(), 1);
+        let missing = session.search(request("!nope", vec![], true));
+        assert_eq!(missing.mode, MODE_SNIPPET);
+        assert!(!missing.results[0].actionable);
+
+        // Favorites toggle persists across a fresh session; invalid config errors.
+        let (favorite, _) = session
+            .toggle_favorite("app", "/Applications/Safari.app")
+            .unwrap();
+        assert!(!favorite);
+        let mut bad = Personalization::default();
+        bad.quicklinks.push(Quicklink {
+            label: "Bad".to_string(),
+            url: "javascript:alert(1)".to_string(),
+            alias: "bad".to_string(),
+        });
+        assert!(session.set_personalization(bad).is_err());
+        // Failed set keeps the previous valid data.
+        assert!(session
+            .personalization()
+            .is_favorite("quicklink", "https://github.com"));
+        std::fs::write(dir.join("personalization.json"), b"{corrupt").unwrap();
+        let (fresh, _) = load_personalization(Some(&dir.join("usage.json")));
+        assert!(fresh.favorites.is_empty());
+        let raw = std::fs::read_to_string(dir.join("personalization.json")).unwrap();
+        assert!(!raw.contains("Hello"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clipboard_search_respects_opt_in_bounds_and_pin() {
+        let (mut session, dir) = temp_session("clipboard");
+        // Disabled by default: launcher `~` shows an honest hint.
+        let disabled = session.search(request("~ hello", vec![], true));
+        assert_eq!(disabled.mode, MODE_CLIPBOARD);
+        assert!(!disabled.results[0].actionable);
+        assert!(disabled.results[0].title.contains("off"));
+
+        let prefs = Personalization {
+            clipboard_enabled: true,
+            clipboard_exclusions: vec!["password=".to_string()],
+            ..Personalization::default()
+        };
+        session.set_personalization(prefs.clone()).unwrap();
+        let rejected = session.clipboard_record("password=hunter2", "linux", false, 1_760_000_000);
+        assert!(!rejected.recorded);
+        assert_eq!(rejected.reason, Some("excluded"));
+        let sensitive = session.clipboard_record("top secret", "linux", true, 1_760_000_000);
+        assert_eq!(sensitive.reason, Some("platform-sensitive"));
+        let recorded =
+            session.clipboard_record("hello clipboard local note", "linux", false, 1_760_000_000);
+        assert!(recorded.recorded);
+        let id = recorded.id.unwrap();
+
+        let found = session.search(request("~ clipboard", vec![], true));
+        assert_eq!(found.mode, MODE_CLIPBOARD);
+        assert_eq!(found.results.len(), 1);
+        assert_eq!(found.results[0].kind, KIND_CLIPBOARD);
+        assert_eq!(found.results[0].action, ACTION_COPY);
+        assert_eq!(found.results[0].value, "hello clipboard local note");
+        assert_eq!(found.results[0].id, format!("clipboard:{id}"));
+
+        session.clipboard_pin(&id, true, 1_760_000_001).unwrap();
+        let pinned = session.search(request("~ clipboard", vec![], true));
+        assert!(pinned.results[0].subtitle.contains("pinned"));
+        // Pause blocks new captures but leaves existing entries searchable.
+        let mut paused = prefs.clone();
+        paused.clipboard_paused = true;
+        session.set_personalization(paused).unwrap();
+        let skipped = session.clipboard_record("new while paused", "linux", false, 1_760_000_002);
+        assert_eq!(skipped.reason, Some("paused"));
+        assert_eq!(
+            session
+                .search(request("~ clipboard", vec![], true))
+                .results
+                .len(),
+            1
+        );
+        assert!(session
+            .clipboard_list_json("", 1_760_000_003)
+            .contains("hello clipboard"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

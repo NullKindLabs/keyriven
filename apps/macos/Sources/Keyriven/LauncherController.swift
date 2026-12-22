@@ -13,6 +13,10 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
     private let rowViews: [ResultRowView]
     private let footerHintLabel = NSTextField(labelWithString: "")
     private let shortcutLabel = NSTextField(labelWithString: "")
+    private let actionPanel = ContextActionPanelView(frame: .zero)
+    private var contextResult: CoreResult?
+    private var personalization: CorePersonalization
+    private var clipboardMonitor: ClipboardMonitor?
     private let fileSearch: FileSearching
     private let aiClient: AiRequesting
     private let aiSecrets: AiSecretStoring
@@ -55,6 +59,7 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
         aiEnvironment: @escaping () -> [String: String] = { AiRuntimeEnvironment.values }
     ) {
         self.core = core
+        self.personalization = (try? core.personalization()) ?? CorePersonalization()
         self.fileSearch = fileSearch
         self.aiClient = aiClient ?? AiClient()
         self.aiSecrets = aiSecrets
@@ -90,6 +95,18 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
         buildInterface()
         installLocalKeyMonitor()
         try? core.setCatalog(catalog.map(\.coreApp))
+        actionPanel.onAction = { [weak self] action in
+            self?.handleContextAction(action)
+        }
+        let monitor = ClipboardMonitor()
+        monitor.onText = { [weak self] text in
+            self?.recordCapturedClipboard(text)
+        }
+        clipboardMonitor = monitor
+        monitor.configure(
+            enabled: personalization.clipboardEnabled,
+            paused: personalization.clipboardPaused
+        )
         applyRows()
         updateFooter()
     }
@@ -101,6 +118,7 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
         fileDebounce?.cancel()
         fileSearch.cancel()
         aiTask?.cancel()
+        clipboardMonitor?.stop()
     }
 
     // MARK: - Construction
@@ -243,7 +261,22 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
             shortcutLabel.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
         ])
 
+        background.addSubview(actionPanel)
+        NSLayoutConstraint.activate([
+            actionPanel.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -16),
+            actionPanel.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -8),
+            actionPanel.widthAnchor.constraint(equalToConstant: 236),
+        ])
+
         window.initialFirstResponder = searchField
+    }
+
+    var isActionPanelVisible: Bool {
+        !actionPanel.isHidden
+    }
+
+    var currentContextActions: [CoreContextAction] {
+        actionPanel.actions
     }
 
     private func installLocalKeyMonitor() {
@@ -268,6 +301,9 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
         if let editor = searchField.currentEditor() as? NSTextView, editor.hasMarkedText() {
             return event
         }
+        if !actionPanel.isHidden {
+            return handleActionPanelKey(event)
+        }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let characters = event.charactersIgnoringModifiers?.lowercased() ?? ""
         if flags.contains(.command), characters == "q" {
@@ -288,6 +324,9 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
         case 53: // escape
             hidePalette()
             return nil
+        case 48: // tab opens the contextual action panel for the selected result
+            openContextActionPanel()
+            return nil
         case 125: // down
             moveSelection(by: 1)
             return nil
@@ -305,6 +344,196 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
             return nil
         default:
             return event
+        }
+    }
+
+    private func handleActionPanelKey(_ event: NSEvent) -> NSEvent? {
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        switch event.keyCode {
+        case 53: // escape
+            closeActionPanel()
+            return nil
+        case 48, 124: // tab / right
+            actionPanel.moveSelection(by: modifiers.contains(.shift) ? -1 : 1)
+            return nil
+        case 123, 126: // left / up
+            actionPanel.moveSelection(by: -1)
+            return nil
+        case 125: // down
+            actionPanel.moveSelection(by: 1)
+            return nil
+        case 36, 76: // return / keypad enter
+            actionPanel.activateSelected()
+            return nil
+        default:
+            // Typing or any other shortcut closes the panel and continues in
+            // the query field (no swallowed keystrokes).
+            closeActionPanel()
+            return event
+        }
+    }
+
+    func openContextActionPanel() {
+        guard let result = selectedResult, result.actionable else { return }
+        let actions = core.contextActions(for: result, favorite: isFavorite(result))
+        guard !actions.isEmpty else {
+            NSSound.beep()
+            return
+        }
+        contextResult = result
+        actionPanel.show(title: result.title, actions: actions)
+        actionPanel.focusSelected()
+        updateFooter()
+    }
+
+    func closeActionPanel(refocus: Bool = true) {
+        guard !actionPanel.isHidden else {
+            contextResult = nil
+            return
+        }
+        actionPanel.hide()
+        contextResult = nil
+        if refocus, window.isVisible {
+            window.makeFirstResponder(searchField)
+        }
+        updateFooter()
+    }
+
+    private func handleContextAction(_ action: CoreContextAction) {
+        guard let result = contextResult else { return }
+        performContextAction(action, for: result)
+    }
+
+    private func favoriteKey(for result: CoreResult) -> String? {
+        switch result.resultKind {
+        case .app, .quicklink:
+            return result.value.isEmpty ? nil : result.value
+        case .snippet:
+            let prefix = "snippet:"
+            return result.id.hasPrefix(prefix) ? String(result.id.dropFirst(prefix.count)) : nil
+        default:
+            return nil
+        }
+    }
+
+    private func favoriteKind(for result: CoreResult) -> String? {
+        switch result.resultKind {
+        case .app: return "app"
+        case .quicklink: return "quicklink"
+        case .snippet: return "snippet"
+        default: return nil
+        }
+    }
+
+    private func isFavorite(_ result: CoreResult) -> Bool {
+        guard let kind = favoriteKind(for: result), let key = favoriteKey(for: result) else {
+            return false
+        }
+        return personalization.favorites.contains { $0.kind == kind && $0.key == key }
+    }
+
+    private func performContextAction(_ action: CoreContextAction, for result: CoreResult) {
+        closeActionPanel(refocus: false)
+        switch action.kind {
+        case "open_app", "open_file":
+            let opened: Bool
+            if result.isMonitorCommand {
+                opened = onOpenMonitor != nil
+                onOpenMonitor?()
+            } else {
+                opened = openPath(result.value)
+            }
+            if opened {
+                core.recordUse(for: result)
+                hidePalette()
+            } else {
+                presentOpenFailure(for: result)
+            }
+        case "reveal_file":
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: result.value)])
+            hidePalette()
+        case "copy_path", "copy", "copy_url":
+            SystemIntegration.copyToClipboard(result.value)
+            hidePalette()
+        case "open_url":
+            guard let url = URL(string: result.value),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  NSWorkspace.shared.open(url)
+            else {
+                presentOpenFailure(for: result)
+                return
+            }
+            hidePalette()
+        case "preview":
+            previewText(result.value, title: result.title)
+        case "add_favorite", "remove_favorite":
+            toggleFavorite(result)
+        default:
+            break
+        }
+    }
+
+    private func toggleFavorite(_ result: CoreResult) {
+        guard let kind = favoriteKind(for: result), let key = favoriteKey(for: result) else {
+            return
+        }
+        do {
+            let outcome = try core.toggleFavorite(kind: kind, key: key)
+            personalization = outcome.personalization
+            refreshForCurrentQuery(preservingSelection: true)
+            if window.isVisible {
+                window.makeFirstResponder(searchField)
+            }
+            announceSelection()
+        } catch {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Could not update favorites"
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: "OK")
+            alertActive = true
+            _ = alert.runModal()
+            alertActive = false
+            if window.isVisible {
+                NSApp.activate(ignoringOtherApps: true)
+                window.makeKeyAndOrderFront(nil)
+                window.makeFirstResponder(searchField)
+            }
+        }
+    }
+
+    private func previewText(_ text: String, title: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = title
+        alert.informativeText = "Full text preview (local only)."
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 440, height: 190))
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 440, height: 190))
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.drawsBackground = true
+        textView.font = NSFont.systemFont(ofSize: 12)
+        textView.string = text
+        textView.setAccessibilityLabel("Full text preview")
+        scroll.documentView = textView
+        alert.accessoryView = scroll
+        alert.addButton(withTitle: "Copy")
+        alert.addButton(withTitle: "Close")
+        alertActive = true
+        defer {
+            alertActive = false
+            if window.isVisible {
+                NSApp.activate(ignoringOtherApps: true)
+                window.makeKeyAndOrderFront(nil)
+                window.makeFirstResponder(searchField)
+            }
+        }
+        if alert.runModal() == .alertFirstButtonReturn {
+            SystemIntegration.copyToClipboard(text)
+            hidePalette()
         }
     }
 
@@ -379,6 +608,26 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
         }
     }
 
+    func reloadPersonalization() {
+        personalization = (try? core.personalization()) ?? personalization
+        clipboardMonitor?.configure(
+            enabled: personalization.clipboardEnabled,
+            paused: personalization.clipboardPaused
+        )
+        closeActionPanel(refocus: false)
+        if window.isVisible {
+            refreshForCurrentQuery(preservingSelection: true)
+        }
+    }
+
+    private func recordCapturedClipboard(_ text: String) {
+        let outcome = core.clipboardRecord(text: text, source: "macos", sensitive: false)
+        guard outcome.recorded, window.isVisible, searchField.stringValue.hasPrefix("~") else {
+            return
+        }
+        refreshForCurrentQuery(preservingSelection: true)
+    }
+
     func toggle() {
         if window.isVisible {
             hidePalette()
@@ -388,6 +637,7 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
     }
 
     func showPalette() {
+        closeActionPanel(refocus: false)
         if window.isVisible {
             activateAndFocusPalette()
             return
@@ -412,6 +662,7 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
 
     func hidePalette() {
         guard window.isVisible else { return }
+        closeActionPanel(refocus: false)
         cancelFileSearch()
         invalidateAi()
         window.orderOut(nil)
@@ -426,6 +677,8 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
     func shutdown() {
         cancelFileSearch()
         invalidateAi()
+        clipboardMonitor?.stop()
+        closeActionPanel(refocus: false)
         if let monitor = localKeyMonitor {
             NSEvent.removeMonitor(monitor)
             localKeyMonitor = nil
@@ -451,6 +704,7 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
 
     func controlTextDidChange(_ obj: Notification) {
         guard !suppressTextChanges else { return }
+        closeActionPanel(refocus: false)
         refreshForCurrentQuery(preservingSelection: false)
     }
 
@@ -499,7 +753,8 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
                 files: [],
                 filesReady: false,
                 useIndexedFiles: false,
-                maxResults: PaletteTheme.rowCount
+                maxResults: PaletteTheme.rowCount,
+                date: KeyrivenCore.localDateString()
             )
             render(response: response, preserveSelectionID: previousSelectionID)
             scheduleFileSearch(for: response, query: query)
@@ -509,6 +764,7 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
     }
 
     private func render(response: CoreSearchResponse, preserveSelectionID: String?) {
+        closeActionPanel(refocus: false)
         guard !response.isError else {
             renderFailure(response.error ?? "Search failed.")
             return
@@ -614,7 +870,8 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
                 files: files,
                 filesReady: true,
                 useIndexedFiles: false,
-                maxResults: PaletteTheme.rowCount
+                maxResults: PaletteTheme.rowCount,
+                date: KeyrivenCore.localDateString()
             )
             render(response: response, preserveSelectionID: previousSelectionID)
         } catch {
@@ -754,6 +1011,7 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
     }
 
     private func renderLocalRows(_ rows: [CoreResult]) {
+        closeActionPanel(refocus: false)
         results = rows
         let actionableIndices = results.indices.filter { results[$0].actionable }
         selectedIndex = actionableIndices.first ?? 0
@@ -780,6 +1038,7 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
     }
 
     private func moveSelection(by delta: Int) {
+        closeActionPanel(refocus: false)
         let actionable = results.indices.filter { results[$0].actionable }
         guard !actionable.isEmpty else { return }
         let currentPosition = actionable.firstIndex(of: selectedIndex) ?? 0
@@ -818,6 +1077,13 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
             hint.append(NSAttributedString(string: key, attributes: keyAttributes))
             hint.append(NSAttributedString(string: " " + label, attributes: textAttributes))
         }
+        if !actionPanel.isHidden {
+            add("↑↓", "Choose")
+            add("↵", "Select")
+            add("esc", "Close")
+            footerHintLabel.attributedStringValue = hint
+            return
+        }
         if actionableCount > 1 {
             add("↑↓", "Navigate")
         }
@@ -830,6 +1096,8 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
                     add("↵", "Open app")
                 case .openFile:
                     add("↵", "Open file")
+                case .openUrl:
+                    add("↵", "Open link")
                 case .askAi:
                     add("↵", "Ask AI")
                 case .copy:
@@ -837,6 +1105,9 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
                 case .none:
                     break
                 }
+            }
+            if !core.contextActions(for: current, favorite: isFavorite(current)).isEmpty {
+                add("tab", "Actions")
             }
         }
         add("esc", "Close")
@@ -862,6 +1133,7 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
     }
 
     private func activateFromClick(_ result: CoreResult) {
+        closeActionPanel(refocus: false)
         guard let index = results.firstIndex(where: { $0.id == result.id }), results[index].actionable else {
             return
         }
@@ -885,6 +1157,19 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
         case .launchApp, .openFile:
             if openPath(result.value) {
                 core.recordUse(for: result)
+                hidePalette()
+            } else {
+                presentOpenFailure(for: result)
+            }
+        case .openUrl:
+            guard let url = URL(string: result.value),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https"
+            else {
+                presentOpenFailure(for: result)
+                return
+            }
+            if NSWorkspace.shared.open(url) {
                 hidePalette()
             } else {
                 presentOpenFailure(for: result)

@@ -42,11 +42,82 @@ public sealed class LauncherViewModel : INotifyPropertyChanged
     private string _footerHint = "Esc Close";
     private string _shortcutLabel = "…";
     private string _shortcutAccessibilityLabel = "Global shortcut unavailable";
+    private CorePersonalization _personalization = new();
 
     public LauncherViewModel(KeyrivenCoreBridge core)
     {
         _core = core;
         _rows = EmptyRows();
+        ReloadPersonalization();
+    }
+
+    public void ReloadPersonalization()
+    {
+        try
+        {
+            _personalization = _core.GetPersonalization();
+        }
+        catch (Exception)
+        {
+            // Keep the last known local preferences; search still works.
+        }
+    }
+
+    public CorePersonalization Personalization => _personalization;
+
+    public bool IsFavorite(CoreResult result)
+    {
+        var kind = FavoriteKind(result);
+        var key = FavoriteKey(result);
+        if (kind is null || key is null)
+        {
+            return false;
+        }
+        return _personalization.Favorites.Any(fav => fav.Kind == kind && fav.Key == key);
+    }
+
+    public bool ToggleFavorite(CoreResult result, out string message)
+    {
+        var kind = FavoriteKind(result);
+        var key = FavoriteKey(result);
+        if (kind is null || key is null)
+        {
+            message = "This result cannot be favorited";
+            return false;
+        }
+        try
+        {
+            var outcome = _core.ToggleFavorite(kind, key);
+            _personalization = outcome.Personalization;
+            message = outcome.Favorite ? "Added to Favorites" : "Removed from Favorites";
+            return outcome.Favorite;
+        }
+        catch (Exception ex)
+        {
+            message = ex.Message;
+            return false;
+        }
+    }
+
+    public static string? FavoriteKind(CoreResult result) => result.Kind switch
+    {
+        "app" => "app",
+        "quicklink" => "quicklink",
+        "snippet" => "snippet",
+        _ => null,
+    };
+
+    public static string? FavoriteKey(CoreResult result)
+    {
+        if (result.Kind is "app" or "quicklink")
+        {
+            return string.IsNullOrEmpty(result.Value) ? null : result.Value;
+        }
+        if (result.Kind == "snippet" && result.Id.StartsWith("snippet:", StringComparison.Ordinal))
+        {
+            return result.Id["snippet:".Length..];
+        }
+        return null;
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -128,11 +199,16 @@ public sealed class LauncherViewModel : INotifyPropertyChanged
         }
     }
 
+    public void SetFooterHint(string hint) => FooterHint = hint;
+
+    public void RefreshFooter() => UpdateFooter();
+
     public CoreSearchResponse? Refresh(
         string query,
         bool filesReady,
         bool useIndexedFiles,
-        string? preserveSelectionId = null)
+        string? preserveSelectionId = null,
+        string date = "")
     {
         try
         {
@@ -141,7 +217,8 @@ public sealed class LauncherViewModel : INotifyPropertyChanged
                 files: Array.Empty<CoreFile>(),
                 filesReady: filesReady,
                 useIndexedFiles: useIndexedFiles,
-                maxResults: RowCount);
+                maxResults: RowCount,
+                date: date);
             ApplyResponse(response, preserveSelectionId);
             return response;
         }
@@ -360,6 +437,9 @@ public sealed class LauncherViewModel : INotifyPropertyChanged
             {
                 "calculator" => "=",
                 "ai" => "?",
+                "snippet" => "!",
+                "quicklink" => "↗",
+                "clipboard" => "≡",
                 "hint" => "i",
                 _ => string.Empty,
             };
@@ -403,12 +483,17 @@ public sealed class LauncherViewModel : INotifyPropertyChanged
                 "launch_app" => "Enter Open app",
                 "open_file" => "Enter Open file",
                 "ask_ai" => "Enter Ask AI",
+                "open_url" => "Enter Open link",
                 "copy" => "Enter Copy result",
                 _ => string.Empty,
             };
             if (!string.IsNullOrEmpty(actionHint))
             {
                 parts.Add(actionHint);
+            }
+            if (KeyrivenCoreBridge.ContextActions(current, IsFavorite(current)).Count > 0)
+            {
+                parts.Add("Tab Actions");
             }
         }
         parts.Add("Esc Close");

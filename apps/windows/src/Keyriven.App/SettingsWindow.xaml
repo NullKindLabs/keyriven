@@ -2,110 +2,202 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Keyriven Settings"
-        Width="520"
-        Height="500"
+        Width="680"
+        Height="880"
         WindowStartupLocation="CenterScreen"
-        ResizeMode="NoResize"
+        ResizeMode="CanResize"
         ShowInTaskbar="True"
         FontFamily="Segoe UI"
         AutomationProperties.Name="Keyriven settings">
-    <Grid Margin="24">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
-            <RowDefinition Height="Auto"/>
-        </Grid.RowDefinitions>
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Margin="24">
+            <TextBlock Text="AI Provider (BYOK, optional)"
+                       FontSize="18"
+                       FontWeight="SemiBold"/>
+            <TextBlock Margin="0,6,0,0"
+                       TextWrapping="Wrap"
+                       Foreground="{DynamicResource SecondaryTextBrush}"
+                       Text="Ask ? questions on Enter. Uses any OpenAI-compatible endpoint. The API key is stored in Windows Credential Manager or read from KEYRIVEN_AI_API_KEY; nothing is sent while typing and secrets are never logged."/>
 
-        <TextBlock Grid.Row="0"
-                   Text="AI Provider (BYOK, optional)"
-                   FontSize="18"
-                   FontWeight="SemiBold"/>
-        <TextBlock Grid.Row="1"
-                   Margin="0,6,0,0"
-                   TextWrapping="Wrap"
-                   Foreground="{DynamicResource SecondaryTextBrush}"
-                   Text="Ask ? questions on Enter. Uses any OpenAI-compatible endpoint. The API key is stored in Windows Credential Manager or read from KEYRIVEN_AI_API_KEY; nothing is sent while typing and secrets are never logged."/>
+            <Grid Margin="0,18,0,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="84"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
 
-        <Grid Grid.Row="2" Margin="0,18,0,0">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="84"/>
-                <ColumnDefinition Width="*"/>
-            </Grid.ColumnDefinitions>
-            <Grid.RowDefinitions>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
-            </Grid.RowDefinitions>
+                <TextBlock Grid.Row="0" Grid.Column="0"
+                           Text="Base URL"
+                           VerticalAlignment="Center"
+                           Foreground="{DynamicResource SecondaryTextBrush}"/>
+                <TextBox x:Name="BaseUrlBox"
+                         Grid.Row="0" Grid.Column="1"
+                         Height="30"
+                         VerticalContentAlignment="Center"
+                         AutomationProperties.Name="AI base URL"
+                         AutomationProperties.HelpText="OpenAI-compatible base URL; /chat/completions is appended."/>
 
-            <TextBlock Grid.Row="0" Grid.Column="0"
-                       Text="Base URL"
-                       VerticalAlignment="Center"
-                       Foreground="{DynamicResource SecondaryTextBrush}"/>
-            <TextBox x:Name="BaseUrlBox"
-                     Grid.Row="0" Grid.Column="1"
-                     Height="30"
-                     VerticalContentAlignment="Center"
-                     AutomationProperties.Name="AI base URL"
-                     AutomationProperties.HelpText="OpenAI-compatible base URL; /chat/completions is appended."/>
-
-            <TextBlock Grid.Row="1" Grid.Column="0"
-                       Margin="0,10,0,0"
-                       Text="Model"
-                       VerticalAlignment="Center"
-                       Foreground="{DynamicResource SecondaryTextBrush}"/>
-            <TextBox x:Name="ModelBox"
-                     Grid.Row="1" Grid.Column="1"
-                     Margin="0,10,0,0"
-                     Height="30"
-                     VerticalContentAlignment="Center"
-                     AutomationProperties.Name="AI model"
-                     AutomationProperties.HelpText="Model name sent to the configured AI provider."/>
-
-            <TextBlock Grid.Row="2" Grid.Column="0"
-                       Margin="0,10,0,0"
-                       Text="API key"
-                       VerticalAlignment="Center"
-                       Foreground="{DynamicResource SecondaryTextBrush}"/>
-            <PasswordBox x:Name="KeyBox"
-                         Grid.Row="2" Grid.Column="1"
+                <TextBlock Grid.Row="1" Grid.Column="0"
+                           Margin="0,10,0,0"
+                           Text="Model"
+                           VerticalAlignment="Center"
+                           Foreground="{DynamicResource SecondaryTextBrush}"/>
+                <TextBox x:Name="ModelBox"
+                         Grid.Row="1" Grid.Column="1"
                          Margin="0,10,0,0"
                          Height="30"
                          VerticalContentAlignment="Center"
-                         AutomationProperties.Name="AI API key"
-                         AutomationProperties.HelpText="Paste a key to store it securely in Windows Credential Manager. Stored keys are never shown again."/>
-        </Grid>
+                         AutomationProperties.Name="AI model"
+                         AutomationProperties.HelpText="Model name sent to the configured AI provider."/>
 
-        <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="0,16,0,0">
-            <Button x:Name="SaveButton"
-                    Content="Save AI Settings"
+                <TextBlock Grid.Row="2" Grid.Column="0"
+                           Margin="0,10,0,0"
+                           Text="API key"
+                           VerticalAlignment="Center"
+                           Foreground="{DynamicResource SecondaryTextBrush}"/>
+                <PasswordBox x:Name="KeyBox"
+                             Grid.Row="2" Grid.Column="1"
+                             Margin="0,10,0,0"
+                             Height="30"
+                             VerticalContentAlignment="Center"
+                             AutomationProperties.Name="AI API key"
+                             AutomationProperties.HelpText="Paste a key to store it securely in Windows Credential Manager. Stored keys are never shown again."/>
+            </Grid>
+
+            <StackPanel Orientation="Horizontal" Margin="0,16,0,0">
+                <Button x:Name="SaveButton"
+                        Content="Save AI Settings"
+                        Padding="14,6"
+                        Click="Save_Click"
+                        AutomationProperties.Name="Save AI settings"/>
+                <Button x:Name="RemoveKeyButton"
+                        Content="Remove Stored Key"
+                        Margin="10,0,0,0"
+                        Padding="14,6"
+                        Click="RemoveKey_Click"
+                        AutomationProperties.Name="Remove stored AI key"/>
+            </StackPanel>
+
+            <TextBlock x:Name="StatusText"
+                       Margin="0,12,0,0"
+                       TextWrapping="Wrap"
+                       AutomationProperties.Name="AI settings status"
+                       AutomationProperties.LiveSetting="Polite"/>
+
+            <Separator Margin="0,18,0,14"/>
+
+            <TextBlock Text="Snippets &amp; Quicklinks (local)"
+                       FontSize="18"
+                       FontWeight="SemiBold"/>
+            <TextBlock Margin="0,6,0,0"
+                       TextWrapping="Wrap"
+                       Foreground="{DynamicResource SecondaryTextBrush}"
+                       Text="Quicklinks open http/https URLs locally (one per line: Label | https://example.com | optional alias, e.g. GitHub | https://github.com | gh). Snippets are plain text copied with !name (one per line: name | text; use {date} for today's date and \n for newlines). Nothing leaves this machine."/>
+            <TextBlock Margin="0,12,0,4"
+                       Text="Quicklinks"/>
+            <TextBox x:Name="QuicklinksBox"
+                     Height="72"
+                     AcceptsReturn="True"
+                     TextWrapping="Wrap"
+                     VerticalScrollBarVisibility="Auto"
+                     AutomationProperties.Name="Quicklinks (Label | URL | optional alias)"/>
+            <TextBlock Margin="0,10,0,4"
+                       Text="Snippets"/>
+            <TextBox x:Name="SnippetsBox"
+                     Height="90"
+                     AcceptsReturn="True"
+                     TextWrapping="Wrap"
+                     VerticalScrollBarVisibility="Auto"
+                     AutomationProperties.Name="Snippets (name | text)"/>
+            <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                <Button x:Name="SaveLauncherButton"
+                        Content="Save Snippets &amp; Quicklinks"
+                        Padding="14,6"
+                        Click="SaveLauncher_Click"
+                        AutomationProperties.Name="Save snippets and quicklinks"/>
+                <TextBlock x:Name="LauncherStatusText"
+                           Margin="12,0,0,0"
+                           VerticalAlignment="Center"
+                           TextWrapping="Wrap"
+                           AutomationProperties.Name="Launcher settings status"
+                           AutomationProperties.LiveSetting="Polite"/>
+            </StackPanel>
+
+            <Separator Margin="0,18,0,14"/>
+
+            <TextBlock Text="Clipboard History (opt-in, local, text only)"
+                       FontSize="18"
+                       FontWeight="SemiBold"/>
+            <TextBlock Margin="0,6,0,0"
+                       TextWrapping="Wrap"
+                       Foreground="{DynamicResource SecondaryTextBrush}"
+                       Text="Local text only — never uploaded, logged, or sent over the network. Auto-removed after 7 days unless pinned; bounded to 100 entries, 64 KiB each and 1 MiB total. Sensitive platform clipboard markers and exclusions are skipped. Limitation: apps that do not mark secrets can still be copied; pause capture when copying secrets. Save settings before capturing."/>
+            <CheckBox x:Name="ClipboardEnabledBox"
+                      Margin="0,10,0,0"
+                      Content="Save local clipboard history (opt-in, text only)"
+                      AutomationProperties.Name="Save local clipboard history (opt-in, text only)"/>
+            <CheckBox x:Name="ClipboardPausedBox"
+                      Margin="0,6,0,0"
+                      Content="Pause clipboard capture"
+                      AutomationProperties.Name="Pause clipboard capture"/>
+            <TextBlock Margin="0,10,0,4"
+                       Text="Clipboard exclusions (one case-insensitive substring per line)"/>
+            <TextBox x:Name="ClipboardExclusionsBox"
+                     Height="50"
+                     AcceptsReturn="True"
+                     TextWrapping="Wrap"
+                     VerticalScrollBarVisibility="Auto"
+                     AutomationProperties.Name="Clipboard exclusions"/>
+            <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                <Button x:Name="SaveClipboardButton"
+                        Content="Save Clipboard Settings"
+                        Padding="14,6"
+                        Click="SaveClipboard_Click"
+                        AutomationProperties.Name="Save clipboard settings"/>
+                <Button x:Name="CaptureClipboardButton"
+                        Content="Capture Current Clipboard"
+                        Margin="10,0,0,0"
+                        Padding="14,6"
+                        Click="CaptureClipboard_Click"
+                        AutomationProperties.Name="Capture current clipboard while Keyriven is focused"/>
+            </StackPanel>
+            <TextBox x:Name="ClipboardSearchBox"
+                     Margin="0,12,0,4"
+                     Height="30"
+                     VerticalContentAlignment="Center"
+                     TextChanged="ClipboardSearchBox_TextChanged"
+                     AutomationProperties.Name="Search local clipboard history"/>
+            <TextBlock x:Name="ClipboardSummaryText"
+                       Margin="0,0,0,6"
+                       TextWrapping="Wrap"
+                       Foreground="{DynamicResource SecondaryTextBrush}"
+                       AutomationProperties.Name="Clipboard history summary"/>
+            <ScrollViewer Height="190" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel x:Name="ClipboardEntriesPanel"/>
+            </ScrollViewer>
+            <Button x:Name="ClearClipboardButton"
+                    Content="Clear Clipboard History"
+                    Margin="0,10,0,0"
+                    HorizontalAlignment="Left"
                     Padding="14,6"
-                    Click="Save_Click"
-                    AutomationProperties.Name="Save AI settings"/>
-            <Button x:Name="RemoveKeyButton"
-                    Content="Remove Stored Key"
-                    Margin="10,0,0,0"
-                    Padding="14,6"
-                    Click="RemoveKey_Click"
-                    AutomationProperties.Name="Remove stored AI key"/>
+                    Click="ClearClipboard_Click"
+                    AutomationProperties.Name="Clear clipboard history"/>
+            <TextBlock x:Name="ClipboardStatusText"
+                       Margin="0,10,0,0"
+                       TextWrapping="Wrap"
+                       AutomationProperties.Name="Clipboard history status"
+                       AutomationProperties.LiveSetting="Polite"/>
+
+            <Button Content="Close"
+                    Margin="0,20,0,0"
+                    HorizontalAlignment="Right"
+                    Padding="18,6"
+                    Click="Close_Click"
+                    AutomationProperties.Name="Close settings"/>
         </StackPanel>
-
-        <TextBlock x:Name="StatusText"
-                   Grid.Row="4"
-                   Margin="0,12,0,0"
-                   TextWrapping="Wrap"
-                   VerticalAlignment="Top"
-                   AutomationProperties.Name="AI settings status"
-                   AutomationProperties.LiveSetting="Polite"/>
-
-        <Button Grid.Row="5"
-                Content="Close"
-                HorizontalAlignment="Right"
-                Padding="18,6"
-                IsDefault="True"
-                Click="Close_Click"
-                AutomationProperties.Name="Close settings"/>
-    </Grid>
+    </ScrollViewer>
 </Window>
