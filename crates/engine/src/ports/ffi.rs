@@ -406,6 +406,295 @@ pub unsafe extern "C" fn keyriven_core_monitor_alerts(request_json: *const c_cha
     monitor_result_c_string(outcome.unwrap_or_else(|_| Err("alert evaluation failed".to_owned())))
 }
 
+fn ok_or_error_json(result: Result<serde_json::Value, String>) -> *mut c_char {
+    let value = match result {
+        Ok(value) => value,
+        Err(error) => serde_json::json!({"ok": false, "error": error}),
+    };
+    to_owned_c_string(value.to_string())
+}
+
+/// Local personalization JSON (favorites, quicklinks/aliases, snippets and
+/// clipboard preferences). Returns `{"ok":true,"personalization":{...}}`.
+/// Release with `keyriven_core_string_free`.
+///
+/// # Safety
+/// `core` must be NULL or a live session pointer.
+#[no_mangle]
+pub unsafe extern "C" fn keyriven_core_personalization_get(core: *mut KeyrivenCore) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<serde_json::Value, String> {
+        if core.is_null() {
+            return Err("Shared core is unavailable".to_string());
+        }
+        // SAFETY: non-null core from keyriven_core_new; access serialized.
+        let core = unsafe { &*core };
+        let session = lock_session(core);
+        Ok(serde_json::json!({
+            "ok": true,
+            "personalization": session.personalization(),
+        }))
+    }));
+    ok_or_error_json(outcome.unwrap_or_else(|_| Err("Personalization unavailable".to_string())))
+}
+
+/// Replace local personalization from a JSON object with the same shape as
+/// `keyriven_core_personalization_get`'s `personalization` field. Returns the
+/// validated personalization or a readable validation error. Atomic local
+/// write; nothing leaves the machine. Release with `keyriven_core_string_free`.
+///
+/// # Safety
+/// `core` must be NULL or live; `json` must be a NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn keyriven_core_personalization_set(
+    core: *mut KeyrivenCore,
+    json: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<serde_json::Value, String> {
+        if core.is_null() {
+            return Err("Shared core is unavailable".to_string());
+        }
+        let text =
+            cstr_to_string(json).ok_or_else(|| "Invalid personalization JSON".to_string())?;
+        let data: crate::ports::personal::Personalization =
+            serde_json::from_str(&text).map_err(|_| "Invalid personalization JSON".to_string())?;
+        // SAFETY: non-null core from keyriven_core_new; access serialized.
+        let core = unsafe { &*core };
+        let mut session = lock_session(core);
+        let saved = session.set_personalization(data)?;
+        Ok(serde_json::json!({"ok": true, "personalization": saved}))
+    }));
+    ok_or_error_json(
+        outcome.unwrap_or_else(|_| Err("Personalization could not be saved".to_string())),
+    )
+}
+
+/// Toggle a favorite (kind: app/quicklink/snippet). Returns
+/// `{"ok":true,"favorite":bool,"personalization":{...}}`. Persisted locally.
+/// Release with `keyriven_core_string_free`.
+///
+/// # Safety
+/// `core` must be NULL or live; `kind` and `key` must be NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn keyriven_core_favorite_toggle(
+    core: *mut KeyrivenCore,
+    kind: *const c_char,
+    key: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<serde_json::Value, String> {
+        if core.is_null() {
+            return Err("Shared core is unavailable".to_string());
+        }
+        let kind = cstr_to_string(kind).ok_or_else(|| "Invalid favorite kind".to_string())?;
+        let key = cstr_to_string(key).ok_or_else(|| "Invalid favorite key".to_string())?;
+        // SAFETY: non-null core from keyriven_core_new; access serialized.
+        let core = unsafe { &*core };
+        let mut session = lock_session(core);
+        let (favorite, personalization) = session.toggle_favorite(&kind, &key)?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "favorite": favorite,
+            "personalization": personalization,
+        }))
+    }));
+    ok_or_error_json(outcome.unwrap_or_else(|_| Err("Favorite could not be updated".to_string())))
+}
+
+/// Safe contextual action metadata for one result. Request JSON:
+/// `{"kind":"file","action":"open_file","favorite":false}`. Returns
+/// `{"ok":true,"actions":[{"id","label","kind"}]}` with no destructive actions.
+/// Release with `keyriven_core_string_free`.
+///
+/// # Safety
+/// `request_json` must be NULL or a NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn keyriven_core_context_actions(request_json: *const c_char) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<serde_json::Value, String> {
+        let text = cstr_to_string(request_json)
+            .ok_or_else(|| "Invalid context action request".to_string())?;
+        let parsed: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|_| "Invalid context action request".to_string())?;
+        let kind = parsed
+            .get("kind")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        let action = parsed
+            .get("action")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        let favorite = parsed
+            .get("favorite")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        Ok(serde_json::json!({
+            "ok": true,
+            "actions": crate::ports::actions::context_actions(kind, action, favorite),
+        }))
+    }));
+    ok_or_error_json(outcome.unwrap_or_else(|_| Err("Context actions unavailable".to_string())))
+}
+
+fn current_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// Record one local clipboard text sample. Request:
+/// `keyriven_core_clipboard_record(core, text, source, sensitive, now)`.
+/// Returns `{"ok":true,"recorded":bool,"reason":...,"id":...}` where reasons
+/// are bounded categories (disabled, paused, platform-sensitive, excluded,
+/// too_large, empty, bounds). Never performs I/O beyond local bounded storage.
+/// Release with `keyriven_core_string_free`.
+///
+/// # Safety
+/// `core` must be NULL or live; `text`/`source` must be NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn keyriven_core_clipboard_record(
+    core: *mut KeyrivenCore,
+    text: *const c_char,
+    source: *const c_char,
+    sensitive: i32,
+    now_epoch_secs: u64,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<serde_json::Value, String> {
+        if core.is_null() {
+            return Err("Shared core is unavailable".to_string());
+        }
+        let text = cstr_to_string(text).ok_or_else(|| "Invalid clipboard text".to_string())?;
+        let source = cstr_to_string(source).unwrap_or_default();
+        // SAFETY: non-null core from keyriven_core_new; access serialized.
+        let core = unsafe { &*core };
+        let mut session = lock_session(core);
+        let outcome = session.clipboard_record(&text, &source, sensitive != 0, now_epoch_secs);
+        let mut value = serde_json::json!({
+            "ok": true,
+            "recorded": outcome.recorded,
+        });
+        if let Some(reason) = outcome.reason {
+            value["reason"] = serde_json::Value::String(reason.to_string());
+        }
+        if let Some(id) = outcome.id {
+            value["id"] = serde_json::Value::String(id);
+        }
+        Ok(value)
+    }));
+    ok_or_error_json(outcome.unwrap_or_else(|_| Err("Clipboard capture failed".to_string())))
+}
+
+/// List/search local clipboard history. `query_json` is optional JSON
+/// `{"query":"..."}`. Returns entries (text only), pin flags, bounds and
+/// enabled/paused state. Prunes expired entries on access. Release with
+/// `keyriven_core_string_free`.
+///
+/// # Safety
+/// `core` must be NULL or live; `query_json` must be NULL or NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn keyriven_core_clipboard_list(
+    core: *mut KeyrivenCore,
+    query_json: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<serde_json::Value, String> {
+        if core.is_null() {
+            return Err("Shared core is unavailable".to_string());
+        }
+        let query = match cstr_to_string(query_json) {
+            Some(text) if !text.trim().is_empty() => {
+                let parsed: serde_json::Value = serde_json::from_str(&text)
+                    .map_err(|_| "Invalid clipboard query JSON".to_string())?;
+                parsed
+                    .get("query")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            }
+            _ => String::new(),
+        };
+        // SAFETY: non-null core from keyriven_core_new; access serialized.
+        let core = unsafe { &*core };
+        let mut session = lock_session(core);
+        let text = session.clipboard_list_json(&query, current_epoch_secs());
+        serde_json::from_str(&text)
+            .map_err(|_| "Clipboard response could not be encoded".to_string())
+    }));
+    ok_or_error_json(outcome.unwrap_or_else(|_| Err("Clipboard history unavailable".to_string())))
+}
+
+/// Pin or unpin one clipboard entry. Returns `{"ok":true,"pinned":bool}` or a
+/// bounded error. Release with `keyriven_core_string_free`.
+///
+/// # Safety
+/// `core` must be NULL or live; `id` must be NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn keyriven_core_clipboard_pin(
+    core: *mut KeyrivenCore,
+    id: *const c_char,
+    pinned: i32,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<serde_json::Value, String> {
+        if core.is_null() {
+            return Err("Shared core is unavailable".to_string());
+        }
+        let id = cstr_to_string(id).ok_or_else(|| "Invalid clipboard id".to_string())?;
+        // SAFETY: non-null core from keyriven_core_new; access serialized.
+        let core = unsafe { &*core };
+        let mut session = lock_session(core);
+        session.clipboard_pin(&id, pinned != 0, current_epoch_secs())?;
+        Ok(serde_json::json!({"ok": true, "pinned": pinned != 0}))
+    }));
+    ok_or_error_json(
+        outcome.unwrap_or_else(|_| Err("Clipboard entry could not be updated".to_string())),
+    )
+}
+
+/// Delete one clipboard entry (management operation only; never exposed in
+/// the contextual action panel). Release with `keyriven_core_string_free`.
+///
+/// # Safety
+/// `core` must be NULL or live; `id` must be NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn keyriven_core_clipboard_delete(
+    core: *mut KeyrivenCore,
+    id: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<serde_json::Value, String> {
+        if core.is_null() {
+            return Err("Shared core is unavailable".to_string());
+        }
+        let id = cstr_to_string(id).ok_or_else(|| "Invalid clipboard id".to_string())?;
+        // SAFETY: non-null core from keyriven_core_new; access serialized.
+        let core = unsafe { &*core };
+        let mut session = lock_session(core);
+        let deleted = session.clipboard_delete(&id)?;
+        Ok(serde_json::json!({"ok": true, "deleted": deleted}))
+    }));
+    ok_or_error_json(
+        outcome.unwrap_or_else(|_| Err("Clipboard entry could not be deleted".to_string())),
+    )
+}
+
+/// Clear all local clipboard history entries. Release with
+/// `keyriven_core_string_free`.
+///
+/// # Safety
+/// `core` must be NULL or live.
+#[no_mangle]
+pub unsafe extern "C" fn keyriven_core_clipboard_clear(core: *mut KeyrivenCore) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<serde_json::Value, String> {
+        if core.is_null() {
+            return Err("Shared core is unavailable".to_string());
+        }
+        // SAFETY: non-null core from keyriven_core_new; access serialized.
+        let core = unsafe { &*core };
+        let mut session = lock_session(core);
+        let cleared = session.clipboard_clear()?;
+        Ok(serde_json::json!({"ok": true, "cleared": cleared}))
+    }));
+    ok_or_error_json(
+        outcome.unwrap_or_else(|_| Err("Clipboard history could not be cleared".to_string())),
+    )
+}
+
 trait ResponseJson {
     fn to_string_json(&self) -> String;
 }
@@ -643,5 +932,104 @@ mod tests {
         let raw = unsafe { keyriven_core_search(std::ptr::null_mut(), request.as_ptr()) };
         assert!(!raw.is_null());
         unsafe { keyriven_core_string_free(raw) };
+    }
+    #[test]
+    fn ffi_personalization_context_and_clipboard_roundtrip() {
+        let usage = std::env::temp_dir().join(format!(
+            "keyriven-core-ffi-features-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let usage_c = c(usage.to_str().unwrap());
+        let core = unsafe { keyriven_core_new(usage_c.as_ptr()) };
+        assert!(!core.is_null());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let preferences = c(&json!({
+            "favorites": [{"kind": "quicklink", "key": "https://github.com"}],
+            "quicklinks": [{"label": "GitHub", "url": "https://github.com", "alias": "gh"}],
+            "snippets": [{"name": "sig", "text": "Regards {date}"}],
+            "clipboardEnabled": true,
+            "clipboardPaused": false,
+            "clipboardExclusions": ["password="]
+        })
+        .to_string());
+        let set =
+            owned_value(unsafe { keyriven_core_personalization_set(core, preferences.as_ptr()) });
+        assert_eq!(set["ok"], true);
+        assert_eq!(set["personalization"]["quicklinks"][0]["alias"], "gh");
+        let got = owned_value(unsafe { keyriven_core_personalization_get(core) });
+        assert_eq!(got["ok"], true);
+        assert_eq!(got["personalization"]["snippets"][0]["name"], "sig");
+
+        let search_gh = search(core, &json!({"query": "gh", "now": 1_760_000_000u64}));
+        assert_eq!(search_gh["results"][0]["kind"], "quicklink");
+        assert_eq!(search_gh["results"][0]["action"], "open_url");
+        let search_sig = search(
+            core,
+            &json!({"query": "!sig", "now": 1_760_000_000u64, "date": "2026-12-22"}),
+        );
+        assert_eq!(search_sig["mode"], "snippet");
+        assert_eq!(search_sig["results"][0]["value"], "Regards 2026-12-22");
+
+        let kind = c("quicklink");
+        let key = c("https://github.com");
+        let toggled = owned_value(unsafe {
+            keyriven_core_favorite_toggle(core, kind.as_ptr(), key.as_ptr())
+        });
+        assert_eq!(toggled["ok"], true);
+        assert_eq!(toggled["favorite"], false);
+
+        let action_request =
+            c(&json!({"kind": "file", "action": "open_file", "favorite": false}).to_string());
+        let actions =
+            owned_value(unsafe { keyriven_core_context_actions(action_request.as_ptr()) });
+        assert_eq!(actions["ok"], true);
+        assert_eq!(actions["actions"][0]["kind"], "open_file");
+        assert_eq!(actions["actions"][1]["kind"], "reveal_file");
+        assert_eq!(actions["actions"][2]["kind"], "copy_path");
+
+        let text = c("hello clipboard");
+        let source = c("test");
+        let recorded = owned_value(unsafe {
+            keyriven_core_clipboard_record(core, text.as_ptr(), source.as_ptr(), 0, now)
+        });
+        assert_eq!(recorded["ok"], true);
+        assert_eq!(recorded["recorded"], true);
+        let id = recorded["id"].as_str().unwrap().to_owned();
+        let sensitive = owned_value(unsafe {
+            keyriven_core_clipboard_record(core, text.as_ptr(), source.as_ptr(), 1, now)
+        });
+        assert_eq!(sensitive["recorded"], false);
+        assert_eq!(sensitive["reason"], "platform-sensitive");
+
+        let query_c = c(r#"{"query":"clipboard"}"#);
+        let listed = owned_value(unsafe { keyriven_core_clipboard_list(core, query_c.as_ptr()) });
+        assert_eq!(listed["ok"], true);
+        assert_eq!(listed["entries"][0]["text"], "hello clipboard");
+        assert!(usage.with_file_name("personalization.json").is_file());
+        assert!(usage.with_file_name("clipboard-history.json").is_file());
+
+        let id_c = c(&id);
+        let pinned = owned_value(unsafe { keyriven_core_clipboard_pin(core, id_c.as_ptr(), 1) });
+        assert_eq!(pinned["ok"], true);
+        let deleted = owned_value(unsafe { keyriven_core_clipboard_delete(core, id_c.as_ptr()) });
+        assert_eq!(deleted["deleted"], true);
+        let cleared = owned_value(unsafe { keyriven_core_clipboard_clear(core) });
+        assert_eq!(cleared["ok"], true);
+
+        unsafe { keyriven_core_free(core) };
+        if let Some(dir) = usage.parent() {
+            let _ = std::fs::remove_file(usage.with_file_name("personalization.json"));
+            let _ = std::fs::remove_file(usage.with_file_name("clipboard-history.json"));
+            let _ = std::fs::remove_file(&usage);
+            let _ = dir;
+        }
     }
 }
