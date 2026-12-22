@@ -71,7 +71,8 @@ jobs:
   macos:
     name: Build and verify macOS app (zip + dmg)
     needs: meta
-    runs-on: macos-15
+    # Keep the release build on the same standard arm64 image as ports.yml.
+    runs-on: macos-26
     timeout-minutes: 40
     permissions:
       contents: read
