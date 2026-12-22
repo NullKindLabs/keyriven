@@ -6,6 +6,7 @@ namespace Keyriven.App;
 internal static class NativeMethods
 {
     public const int WmHotkey = 0x0312;
+    public const int WmClipboardUpdate = 0x031D;
 
     public const uint ModAlt = 0x0001;
     public const uint ModControl = 0x0002;
@@ -43,6 +44,17 @@ internal static class NativeMethods
         public RECT rcWork;
         public uint dwFlags;
     }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool AddClipboardFormatListener(IntPtr hWnd);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool RemoveClipboardFormatListener(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern uint RegisterClipboardFormat(string formatName);
 
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

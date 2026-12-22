@@ -239,4 +239,192 @@ public sealed class CoreBridgeTests : IDisposable
         Assert.False(core.RecordUse("app", "x"));
         core.Dispose();
     }
+
+    [Fact]
+    public void PersonalizationFavoritesAliasesSnippetsAndContextActionsStayLocal()
+    {
+        using var core = new KeyrivenCoreBridge(_usagePath);
+        core.SetCatalog(SampleApps());
+        var prefs = new CorePersonalization
+        {
+            Favorites = new List<CoreFavorite> { new() { Kind = "app", Key = @"C:\Apps\Safari.lnk" } },
+            Quicklinks = new List<CoreQuicklink>
+            {
+                new() { Label = "GitHub", Url = "https://github.com", Alias = "gh" },
+            },
+            Snippets = new List<CoreSnippet>
+            {
+                new() { Name = "sig", Text = "Regards {date}" },
+            },
+            ClipboardEnabled = true,
+            ClipboardExclusions = new List<string> { "password=" },
+        };
+        var saved = core.SetPersonalization(prefs);
+        Assert.Equal("gh", saved.Quicklinks[0].Alias);
+        Assert.True(saved.ClipboardEnabled);
+        Assert.True(File.Exists(Path.Combine(_tempDirectory, "personalization.json")));
+
+        var empty = core.Search(string.Empty, now: 1_760_000_000);
+        Assert.Equal("Safari", empty.Results[0].Title);
+        Assert.Contains(core.GetPersonalization().Favorites, fav => fav.Kind == "app" && fav.Key == @"C:\Apps\Safari.lnk");
+
+        var alias = core.Search("gh", now: 1_760_000_000);
+        Assert.Equal("quicklink", alias.Results[0].Kind);
+        Assert.Equal("open_url", alias.Results[0].Action);
+        Assert.Equal("https://github.com", alias.Results[0].Value);
+
+        var snippet = core.Search("!sig", now: 1_760_000_000, date: "2026-12-22");
+        Assert.Equal("snippet", snippet.Mode);
+        Assert.Equal("snippet", snippet.Results[0].Kind);
+        Assert.Equal("copy", snippet.Results[0].Action);
+        Assert.Equal("Regards 2026-12-22", snippet.Results[0].Value);
+
+        // Quicklink alias, snippet and favorite persist across a fresh session.
+        using var reloaded = new KeyrivenCoreBridge(_usagePath);
+        reloaded.SetCatalog(SampleApps());
+        Assert.Equal("https://github.com", reloaded.Search("gh", now: 1_760_000_000).Results[0].Value);
+        Assert.Equal("Regards 2026-12-22", reloaded.Search("!sig", now: 1_760_000_000, date: "2026-12-22").Results[0].Value);
+
+        // Invalid quicklinks are rejected without overwriting valid data.
+        var invalid = reloaded.GetPersonalization();
+        invalid.Quicklinks.Add(new CoreQuicklink { Label = "Bad", Url = "javascript:alert(1)", Alias = "bad" });
+        Assert.Throws<InvalidOperationException>(() => reloaded.SetPersonalization(invalid));
+        Assert.Equal("https://github.com", reloaded.GetPersonalization().Quicklinks[0].Url);
+
+        var toggled = reloaded.ToggleFavorite("quicklink", "https://github.com");
+        Assert.True(toggled.Favorite);
+        Assert.Contains(toggled.Personalization.Favorites, fav => fav.Kind == "quicklink" && fav.Key == "https://github.com");
+        var removed = reloaded.ToggleFavorite("quicklink", "https://github.com");
+        Assert.False(removed.Favorite);
+
+        // Contextual actions are non-destructive and route-specific.
+        var calc = reloaded.Search("= 2+2", now: 1_760_000_000).Results[0];
+        var calcActions = KeyrivenCoreBridge.ContextActions(calc, favorite: false);
+        Assert.Single(calcActions);
+        Assert.Equal("copy", calcActions[0].Kind);
+        Assert.Equal("Copy result", calcActions[0].Label);
+
+        var regular = reloaded.Search("safari", now: 1_760_000_000).Results[0];
+        var appActions = KeyrivenCoreBridge.ContextActions(regular, favorite: false);
+        Assert.Contains(appActions, action => action.Kind == "open_app");
+        Assert.Contains(appActions, action => action.Kind == "add_favorite");
+        Assert.DoesNotContain(appActions, action => action.Kind is "delete" or "clear" or "run" or "shell");
+
+        reloaded.SetFiles(new[]
+        {
+            new CoreFile { Path = @"C:\Users\demo\report.pdf", Subtitle = "File · Documents" },
+        });
+        var file = reloaded.Search("/report", filesReady: true, useIndexedFiles: true, now: 1_760_000_000).Results[0];
+        var fileActions = KeyrivenCoreBridge.ContextActions(file, favorite: false);
+        Assert.Equal(new[] { "open_file", "reveal_file", "copy_path" }, fileActions.Select(a => a.Kind).ToArray());
+    }
+
+    [Fact]
+    public void ClipboardHistoryIsOptInBoundedPrivateAndPausable()
+    {
+        using var core = new KeyrivenCoreBridge(_usagePath);
+        var now = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var disabled = core.ClipboardRecord("hello", "windows", now: now);
+        Assert.False(disabled.Recorded);
+        Assert.Equal("disabled", disabled.Reason);
+
+        var prefs = core.GetPersonalization();
+        prefs.ClipboardEnabled = true;
+        prefs.ClipboardExclusions = new List<string> { "password=" };
+        core.SetPersonalization(prefs);
+
+        var sensitive = core.ClipboardRecord("secret", "windows", sensitive: true, now: now);
+        Assert.False(sensitive.Recorded);
+        Assert.Equal("platform-sensitive", sensitive.Reason);
+        var excluded = core.ClipboardRecord("password=hunter2", "windows", now: now);
+        Assert.Equal("excluded", excluded.Reason);
+        var recorded = core.ClipboardRecord("hello clipboard local note", "windows", now: now);
+        Assert.True(recorded.Recorded);
+        Assert.NotNull(recorded.Id);
+
+        var list = core.ClipboardList("clipboard");
+        Assert.True(list.Enabled);
+        var row = Assert.Single(list.Entries);
+        Assert.Equal("hello clipboard local note", row.Text);
+        Assert.False(row.Pinned);
+        Assert.True(File.Exists(Path.Combine(_tempDirectory, "clipboard-history.json")));
+
+        core.ClipboardPin(row.Id, true);
+        Assert.True(Assert.Single(core.ClipboardList("").Entries).Pinned);
+
+        prefs = core.GetPersonalization();
+        prefs.ClipboardPaused = true;
+        core.SetPersonalization(prefs);
+        var paused = core.ClipboardRecord("while paused", "windows", now: now + 1);
+        Assert.Equal("paused", paused.Reason);
+        Assert.Single(core.ClipboardList("").Entries);
+
+        // A fresh session reloads pinned history; search in launcher works locally.
+        using var reloaded = new KeyrivenCoreBridge(_usagePath);
+        Assert.True(reloaded.ClipboardList("").Entries[0].Pinned);
+        var search = reloaded.Search("~ clipboard", now: now + 2);
+        Assert.Equal("clipboard", search.Mode);
+        Assert.Equal("copy", search.Results[0].Action);
+        Assert.Equal("hello clipboard local note", search.Results[0].Value);
+        var actions = KeyrivenCoreBridge.ContextActions(search.Results[0], favorite: false);
+        Assert.Contains(actions, action => action.Kind == "copy");
+        Assert.Contains(actions, action => action.Kind == "preview");
+
+        Assert.True(reloaded.ClipboardDelete(row.Id));
+        Assert.Empty(reloaded.ClipboardList("").Entries);
+        prefs = reloaded.GetPersonalization();
+        prefs.ClipboardPaused = false;
+        reloaded.SetPersonalization(prefs);
+        Assert.True(reloaded.ClipboardRecord("a", "windows", now: now + 3).Recorded);
+        Assert.Equal(1, reloaded.ClipboardClear());
+        Assert.Empty(reloaded.ClipboardList("").Entries);
+    }
+
+    [Fact]
+    public void LauncherTextConfigParsesAliasesAndSnippetEscapes()
+    {
+        var (links, linkError) = LauncherTextConfig.ParseQuicklinks(
+            "GitHub | https://github.com | GH\n# comment\nDocs | https://example.com");
+        Assert.Null(linkError);
+        Assert.Equal(2, links.Count);
+        Assert.Equal("gh", links[0].Alias);
+        Assert.Equal("", links[1].Alias);
+        Assert.Contains("GitHub | https://github.com | gh", LauncherTextConfig.FormatQuicklinks(links));
+
+        var (badLinks, badLinkError) = LauncherTextConfig.ParseQuicklinks("Bad line without pipe");
+        Assert.Empty(badLinks);
+        Assert.NotNull(badLinkError);
+
+        var (snippets, snippetError) = LauncherTextConfig.ParseSnippets(
+            "sig | Best,\\nPrakhar {date}\n# ignored\nnote | a | b");
+        Assert.Null(snippetError);
+        Assert.Equal(2, snippets.Count);
+        Assert.Equal("Best,\nPrakhar {date}", snippets[0].Text);
+        Assert.Equal("a | b", snippets[1].Text);
+        var round = LauncherTextConfig.ParseSnippets(LauncherTextConfig.FormatSnippets(snippets));
+        Assert.Null(round.Error);
+        Assert.Equal(snippets[0].Text, round.Items[0].Text);
+        Assert.Equal(snippets[1].Text, round.Items[1].Text);
+        Assert.NotNull(LauncherTextConfig.ParseSnippets("missing separator").Error);
+    }
+
+
+    [Fact]
+    public void ClipboardSensitivityRecognizesPlatformMarkersAndZeroFlags()
+    {
+        Assert.True(ClipboardSensitivity.IsSensitiveFormatName("ExcludeClipboardContentFromMonitorProcessing"));
+        Assert.True(ClipboardSensitivity.IsSensitiveFormatName("Clipboard Viewer Ignore"));
+        Assert.True(ClipboardSensitivity.IsSensitiveFormatName("x-kde-passwordManagerHint"));
+        Assert.True(ClipboardSensitivity.IsSensitiveFormatName("org.nspasteboard.ConcealedType"));
+        Assert.False(ClipboardSensitivity.IsSensitiveFormatName("CF_UNICODETEXT"));
+        Assert.False(ClipboardSensitivity.IsSensitiveFormatName("text/plain"));
+
+        var zero = BitConverter.GetBytes(0u);
+        var one = BitConverter.GetBytes(1u);
+        Assert.True(ClipboardSensitivity.IsZeroDwordFlag("CanIncludeInClipboardHistory", zero));
+        Assert.False(ClipboardSensitivity.IsZeroDwordFlag("CanIncludeInClipboardHistory", one));
+        Assert.True(ClipboardSensitivity.IsZeroDwordFlag("CanUploadToCloudClipboard", zero));
+        Assert.False(ClipboardSensitivity.IsZeroDwordFlag("CanUploadToCloudClipboard", null));
+    }
+
 }
