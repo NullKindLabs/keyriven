@@ -137,10 +137,21 @@ GSettings custom keybindings; using GSettings respects dconf policy/denial.
 |---|---|
 | ↑ / ↓, Ctrl+P / Ctrl+N | move selection |
 | PageUp / PageDown | move by five |
-| Enter | open selected result; on a `?` query, submit it to AI |
+| Tab | open the contextual action panel for the selected result (when actions exist) |
+| action panel: ↑ / ↓, Tab / Shift+Tab | move between safe actions; Esc closes; Enter runs the selected action |
+| Enter | open selected result (default action); on a `?` query, submit it to AI; on a snippet/clipboard row, copy |
 | Esc or Ctrl+Q | close (clears the query) |
 | Ctrl+, | open Settings |
 | mouse click | activate that row |
+
+The **contextual action panel** never exposes destructive operations. Apps offer
+Open and Add/Remove Favorites; quicklinks offer Open link, Copy URL and
+Add/Remove Favorites; file results offer Open, Reveal in folder and Copy path;
+calculator results offer Copy result; AI answers offer Copy answer; snippets
+offer Copy snippet, Preview and Add/Remove Favorites; clipboard rows offer
+Copy item, Preview and Pin/Unpin. `>` command confirmations, MCP tools and
+`status` rows do not add quick actions; confirmations still require the existing
+explicit dialog.
 
 The launcher also hides when it loses focus (unless a dialog is open).
 
@@ -154,6 +165,8 @@ The launcher also hides when it loses focus (unless a dialog is open).
 | `> ls -la` | engine `search` (explicit shell). Results ask for confirmation first. Forwarded unchanged. |
 | `@tool {"x":1}` | engine `search` (configured MCP tool). Forwarded unchanged. |
 | `? what is …` | BYOK AI — **only when Enter is pressed**, handled locally, never sent to the engine. |
+| `!sig` | local snippet (`!` lists snippets). Expands `{date}` locally and copies plain text on Enter; never forwarded to the engine. |
+| `~ note` | search opt-in local clipboard history (copy/pin/preview). Never forwarded to the engine. |
 
 While typing, `?` queries show only a hint row. No network and no command
 execution happen while typing anywhere in the launcher. Engine searches
@@ -215,8 +228,14 @@ color_scheme=system        # system | light | dark
 accent=blue                # blue | teal | rose
 ai_base_url=https://api.openai.com/v1
 ai_model=gpt-4o-mini
-quicklink=GitHub | https://github.com
-quicklink=Docs | https://example.com/docs
+quicklink=GitHub | https://github.com | gh
+quicklink=Docs | https://example.com/docs | docs
+snippet=sig | Best regards,\nPrakhar {date}
+favorite=app | org.gnome.Calculator.desktop
+favorite=quicklink | https://github.com
+clipboard_history_enabled=false # opt-in local text-only clipboard history
+clipboard_history_paused=false  # pause capture while keeping history searchable
+clipboard_exclude=password=      # one case-insensitive substring per line (max 32)
 welcome_done=false         # first-launch welcome dismissed
 first_launch_complete=false # automatic first-launch setup attempted
 shortcut_enabled=true      # GNOME toggle shortcut managed by Keyriven
@@ -227,7 +246,37 @@ autostart_enabled=true     # XDG login autostart entry enabled
 - Themes: Light/Dark set GTK's prefer-dark flag; System leaves the GTK
   theme in charge. Accent colours recolour selection/focus highlights.
 - Quicklinks appear on the empty-query screen and match the typed query
-  by label/URL. Only `http://`/`https://` URLs with a valid host open.
+  by label/URL/alias. Only `http://`/`https://` URLs with a valid host open.
+  Aliases are optional lowercase tokens (`quicklink=GitHub | https://github.com | gh`);
+  typing `gh` resolves the quicklink locally. The defaults include GitHub (`gh`)
+  and Wikipedia (`wiki`).
+- Favorites are persisted locally in `settings.conf` (`favorite=app | <desktop id>`,
+  `favorite=quicklink | <url>`, `favorite=snippet | <name>`). On an empty query
+  favorites are listed first, still ranked with the existing usage/name ordering;
+  favorite app/quicklink matches receive a small boost in typed results. Toggle
+  favorites from the contextual action panel (Tab) or edit `favorite=` lines.
+- Snippets are local plain text stored in `settings.conf` as
+  `snippet=name | text` (one per line; use `\n` for newlines and `{date}` for
+  today's local date). `!` lists them; `!name` shows a bounded preview and Enter
+  copies the expanded text. There is no system-wide text expansion or automatic
+  paste.
+- Settings also edits quicklinks (with aliases), snippets, and clipboard history
+  settings (`Save` applies them). Clipboard history is off by default. When
+  enabled it stores local text only under
+  `$XDG_STATE_HOME/keyriven/clipboard-history.json` (mode 0600), bounded to 100
+  entries, 64 KiB per entry, 1 MiB total, and 7-day retention for unpinned entries;
+  pinned entries (max 50, bounded by total size) survive automatic eviction. The
+  clipboard manager in Settings supports search, copy, pin/unpin, delete, clear
+  (with confirmation), capture current clipboard, pause, and exclusions. No
+  networking or telemetry is involved.
+- On GNOME Wayland background clipboard monitoring is unavailable by design;
+  Keyriven does **not** try to bypass compositor permissions. Instead Settings
+  shows the limitation and offers **Capture current clipboard** while Keyriven is
+  focused. On X11, clipboard changes are captured event-driven (only while
+  Keyriven is running, history enabled and not paused); sensitive MIME hints and
+  configured exclusions are skipped. Apps that do not mark secrets cannot be
+  detected, so pause capture when copying secrets. Background capture is not
+  available when the app is not running.
 - Toggle shortcut / Start on login: shown with verified status in Settings;
   Change shortcut opens the conflict-aware chooser (or Disable shortcut)
   and login autostart is toggled independently. These two controls apply
@@ -269,10 +318,15 @@ autostart_enabled=true     # XDG login autostart entry enabled
 
 ## Privacy summary
 
-No history, no telemetry, no query logging. Persisted data: settings
-theme/AI endpoint/model/quicklinks, first-launch/shortcut/autostart state,
-and per-app launch counts (app ids only). Secrets exist only in the
-environment of the running process.
+No telemetry, no query logging, and no clipboard networking. Persisted data:
+settings (theme, AI endpoint/model, quicklinks/aliases, snippets, favorites,
+first-launch/shortcut/autostart state, clipboard preferences/exclusions), per-app
+launch counts (app ids only), and — only when opted in — local clipboard history
+text in a private (`0600`) state file. AI questions remain unpersisted; secrets
+exist only in the environment of the running process. Clipboard history is local
+plaintext on disk; clear it or pause capture when handling secrets. Linux
+sensitive-clipboard hints are best-effort (Wayland background capture is not
+attempted; X11 hints vary by toolkit).
 
 ## Tests
 
@@ -285,7 +339,8 @@ cargo fmt --check --manifest-path apps/desktop/Cargo.toml
 ```
 
 Coverage: fuzzy ranking/routing (including `/` stripping to a plain engine
-query and refusal to forward empty or `= > @ ? /`-prefixed remainders),
+query, local `!` snippet and `~` clipboard routes that never reach the engine,
+and refusal to forward empty or `= > @ ? /`-prefixed remainders),
 first-launch shortcut setup with an in-memory GSettings mock and isolated
 temp config (recorded laptop fixture where Alt+Space/Super+Space and IBus
 Ctrl+Space are occupied so Ctrl+Alt+Space is chosen; fallback ordering;
@@ -301,7 +356,11 @@ canonical entry), plus fake-gsettings tests for `setup-shortcut.sh`
 (dry-run, fallback, idempotency, all-taken refusal, explicit conflict refusal,
 remove, denial, foreign/inactive/malformed canonical protection, existing
 Ctrl+Space warning, moved Keyriven adoption beside foreign canonical),
-deadline alignment (search/run desktop deadlines exceed the engine's
+presentation tests for favorites/quicklink aliases, snippets (`{date}` preview
+and copy), contextual actions (files open/reveal/copy path, calculator/AI copy,
+no destructive actions), settings validation/persistence for aliases, snippets,
+favorites and clipboard exclusions, clipboard opt-in/pause/retention/size/pin
+bounds and private-file persistence; deadline alignment (search/run desktop deadlines exceed the engine's
 clamped maxima from `config.rs`; run-timeout feedback warns the operation
 may have run and must be checked before repeating, never suggesting a
 blind rerun),
@@ -347,3 +406,11 @@ checks).
   affects the next login. On unsupported desktops, first-launch autostart
   is not auto-installed and the stored preference starts disabled (the
   welcome/settings toggle can still opt in to the XDG autostart entry).
+- **Clipboard history**: Linux background capture is only attempted on X11 while
+  Keyriven is running; on GNOME Wayland background monitoring is unavailable by
+  design, so use Settings → Capture current clipboard while focused. Sensitive
+  hints are best-effort (X11 toolkit hints vary); configured exclusions and
+  pausing are the reliable controls for secrets. History is stored locally as
+  plaintext under your user state directory (mode 0600) and is not encrypted.
+- **Snippets**: plain-text local copy only (`{date}` expands locally); no
+  system-wide expansion, auto-paste or rich formatting.

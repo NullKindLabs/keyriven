@@ -6,6 +6,7 @@
 //! The explicit `/` prefix is the only way a plain search reaches the engine.
 
 use crate::catalog::AppEntry;
+use crate::settings::{normalize_alias, FavoriteRef, QuickLink};
 use std::collections::HashMap;
 
 /// How a query should be routed. Routing is decided locally, before any I/O.
@@ -20,6 +21,10 @@ pub enum Route {
     EnginePlain,
     /// `?` prefix: BYOK AI, handled locally on explicit submission only.
     Ai,
+    /// `!` prefix: local snippets (`!name`), copied on Enter. Never leaves the machine.
+    Snippet,
+    /// `~` prefix: local clipboard history search. Never leaves the machine.
+    Clipboard,
 }
 
 /// Decide routing from the first character. `?` queries are never routed to
@@ -29,6 +34,8 @@ pub enum Route {
 pub fn route(query: &str) -> Route {
     match query.chars().next() {
         Some('?') => Route::Ai,
+        Some('!') => Route::Snippet,
+        Some('~') => Route::Clipboard,
         Some('=') | Some('>') | Some('@') => Route::Engine,
         Some('/') => Route::EnginePlain,
         _ => Route::Local,
@@ -59,7 +66,7 @@ pub fn engine_query(query: &str) -> Option<&str> {
     match route(query) {
         Route::Engine => Some(query),
         Route::EnginePlain => plain_engine_query(query),
-        Route::Local | Route::Ai => None,
+        Route::Local | Route::Ai | Route::Snippet | Route::Clipboard => None,
     }
 }
 
@@ -158,6 +165,105 @@ pub fn score_app(query: &str, app: &AppEntry) -> Option<i64> {
     best
 }
 
+/// Whether `app` is in the local favorites list (keyed by desktop id).
+pub fn is_favorite_app(favorites: &[FavoriteRef], app: &AppEntry) -> bool {
+    favorites
+        .iter()
+        .any(|fav| fav.kind == "app" && fav.key == app.id)
+}
+
+pub fn is_favorite_quicklink(favorites: &[FavoriteRef], quicklink: &QuickLink) -> bool {
+    favorites.iter().any(|fav| {
+        fav.kind == "quicklink" && (fav.key == quicklink.url || fav.key == quicklink.label)
+    })
+}
+
+pub fn is_favorite_snippet(favorites: &[FavoriteRef], name: &str) -> bool {
+    favorites
+        .iter()
+        .any(|fav| fav.kind == "snippet" && fav.key == name)
+}
+
+/// Score a quicklink against a query, preferring an exact alias match.
+pub fn score_quicklink(query: &str, quicklink: &QuickLink) -> Option<i64> {
+    let query = query.trim();
+    if query.is_empty() {
+        return None;
+    }
+    let lower = query.to_lowercase();
+    let mut best: Option<i64> = None;
+    let mut consider = |score: i64| {
+        if best.is_none_or(|current| score > current) {
+            best = Some(score);
+        }
+    };
+    if !quicklink.alias.is_empty() {
+        let alias = normalize_alias(&quicklink.alias);
+        if alias == lower {
+            consider(360);
+        } else if alias.starts_with(&lower) {
+            consider(260);
+        } else if let Some(score) = fuzzy_score(query, &quicklink.alias) {
+            consider(score + 160);
+        }
+    }
+    if let Some(score) = fuzzy_score(query, &quicklink.label) {
+        consider(score + 90);
+    }
+    if let Some(score) = fuzzy_score(query, &quicklink.url) {
+        consider(score + 20);
+    }
+    best
+}
+
+/// Rank apps with their scores. Empty query: most-used (and favorites) first,
+/// then name. Non-empty: fuzzy score plus usage and favorite boosts.
+pub fn rank_apps_scored<'a>(
+    query: &str,
+    apps: &'a [AppEntry],
+    usage: &HashMap<String, u64>,
+    favorites: &[FavoriteRef],
+    limit: usize,
+) -> Vec<(i64, &'a AppEntry)> {
+    let q = query.trim();
+    let mut scored: Vec<(i64, &AppEntry)> = Vec::new();
+    if q.is_empty() {
+        for app in apps {
+            let used = usage.get(&app.id).copied().unwrap_or(0) as i64;
+            let favorite = if is_favorite_app(favorites, app) {
+                100_000
+            } else {
+                0
+            };
+            scored.push((favorite + used * 10, app));
+        }
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.name.cmp(&b.1.name))
+                .then_with(|| a.1.id.cmp(&b.1.id))
+        });
+    } else {
+        for app in apps {
+            if let Some(s) = score_app(q, app) {
+                let used = usage.get(&app.id).copied().unwrap_or(0) as i64;
+                let favorite = if is_favorite_app(favorites, app) {
+                    40
+                } else {
+                    0
+                };
+                scored.push((s + used * 5 + favorite, app));
+            }
+        }
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.name.cmp(&b.1.name))
+                .then_with(|| a.1.id.cmp(&b.1.id))
+        });
+    }
+    scored.truncate(limit);
+    scored
+}
+
 /// Rank apps for `query`. Empty query: most-used first, then name.
 /// Non-empty: fuzzy score plus a small usage boost. Bounded by `limit`.
 pub fn rank_apps<'a>(
@@ -166,25 +272,10 @@ pub fn rank_apps<'a>(
     usage: &HashMap<String, u64>,
     limit: usize,
 ) -> Vec<&'a AppEntry> {
-    let q = query.trim();
-    let mut scored: Vec<(i64, &AppEntry)> = Vec::new();
-    if q.is_empty() {
-        for app in apps {
-            let used = usage.get(&app.id).copied().unwrap_or(0) as i64;
-            scored.push((used * 10, app));
-        }
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-    } else {
-        for app in apps {
-            if let Some(s) = score_app(q, app) {
-                let used = usage.get(&app.id).copied().unwrap_or(0) as i64;
-                scored.push((s + used * 5, app));
-            }
-        }
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-    }
-    scored.truncate(limit);
-    scored.into_iter().map(|(_, app)| app).collect()
+    rank_apps_scored(query, apps, usage, &[], limit)
+        .into_iter()
+        .map(|(_, app)| app)
+        .collect()
 }
 
 #[cfg(test)]
@@ -213,6 +304,8 @@ mod tests {
         assert_eq!(route("/report.txt"), Route::EnginePlain);
         assert_eq!(route("/"), Route::EnginePlain);
         assert_eq!(route("?what is this"), Route::Ai);
+        assert_eq!(route("!sig"), Route::Snippet);
+        assert_eq!(route("~clip"), Route::Clipboard);
         assert_eq!(route(""), Route::Local);
     }
 
@@ -254,6 +347,8 @@ mod tests {
         // Local and AI queries never reach the engine either.
         assert_eq!(engine_query("firefox"), None);
         assert_eq!(engine_query("?what is this"), None);
+        assert_eq!(engine_query("!sig"), None);
+        assert_eq!(engine_query("~clip"), None);
         assert_eq!(engine_query(""), None);
         assert_eq!(plain_engine_query("report.txt"), None);
     }
@@ -302,5 +397,39 @@ mod tests {
         assert!(score_app("term", &a).is_some());
         assert!(score_app("shell", &a).is_some());
         assert!(score_app("nope", &a).is_none());
+    }
+    #[test]
+    fn snippet_and_clipboard_prefixes_never_reach_the_engine() {
+        for query in ["!sig", "!", "! unknown", "~", "~clip", "~hello world"] {
+            assert!(engine_query(query).is_none(), "{query}");
+        }
+        assert_eq!(route("!sig"), Route::Snippet);
+        assert_eq!(route("~clip"), Route::Clipboard);
+    }
+
+    #[test]
+    fn quicklink_alias_matches_exactly_and_beats_fuzzy() {
+        let gh = QuickLink {
+            label: "GitHub".to_string(),
+            url: "https://github.com".to_string(),
+            alias: "gh".to_string(),
+        };
+        let docs = QuickLink {
+            label: "Docs".to_string(),
+            url: "https://example.com/docs".to_string(),
+            alias: "docs".to_string(),
+        };
+        assert_eq!(score_quicklink("gh", &gh), Some(360));
+        assert!(score_quicklink("g", &gh).unwrap() > 0);
+        assert!(
+            score_quicklink("docs", &docs).unwrap() > score_quicklink("docs", &gh).unwrap_or(0)
+        );
+        assert_eq!(score_quicklink("zzzz", &gh), None);
+        let favorites = vec![FavoriteRef {
+            kind: "quicklink".to_string(),
+            key: "https://github.com".to_string(),
+        }];
+        assert!(is_favorite_quicklink(&favorites, &gh));
+        assert!(!is_favorite_quicklink(&favorites, &docs));
     }
 }

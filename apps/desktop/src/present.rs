@@ -5,9 +5,14 @@
 //! plain data, so every mode can be unit-tested without a display.
 
 use crate::catalog::AppEntry;
+use crate::clipboard::{visible_entries, ClipboardEntry};
 use crate::engine::{Action, EngineItem};
-use crate::search::{ai_question, plain_engine_query, rank_apps, route, Route};
-use crate::settings::QuickLink;
+use crate::search::{
+    ai_question, fuzzy_score, is_favorite_app, is_favorite_quicklink, is_favorite_snippet,
+    plain_engine_query, rank_apps_scored, route, score_quicklink, Route,
+};
+use crate::settings::{FavoriteRef, QuickLink};
+use crate::snippets::{expand_snippet, snippet_preview, Snippet};
 use std::collections::HashMap;
 
 pub const MAX_APP_ROWS: usize = 8;
@@ -37,6 +42,16 @@ pub const VISIBLE_ROWS: usize = 6;
 pub enum RowKind {
     App(String),
     QuickLink(String, String), // label, url
+    Snippet {
+        name: String,
+        rendered: String,
+    },
+    Clipboard {
+        id: String,
+        text: String,
+        pinned: bool,
+        source: String,
+    },
     Engine(EngineItem),
     AiSubmit,
     AiAnswer(String),
@@ -56,17 +71,106 @@ pub struct RowContext<'a> {
     pub apps: &'a [AppEntry],
     pub usage: &'a HashMap<String, u64>,
     pub quicklinks: &'a [QuickLink],
+    pub snippets: &'a [Snippet],
+    pub favorites: &'a [FavoriteRef],
+    pub clipboard_entries: &'a [ClipboardEntry],
+    pub clipboard_enabled: bool,
+    pub clipboard_paused: bool,
+    pub clipboard_background_available: bool,
+    pub now: u64,
+    pub date: &'a str,
     pub engine_items: &'a [EngineItem],
     pub engine_pending: bool,
     pub engine_notice: Option<&'a str>,
     pub ai_pending: bool,
 }
 
+fn local_rows(query: &str, ctx: &RowContext<'_>, rows: &mut Vec<RowKind>) {
+    let q = query.trim();
+    if q.is_empty() {
+        let ranked = rank_apps_scored("", ctx.apps, ctx.usage, ctx.favorites, ctx.apps.len());
+        let mut app_rows = 0usize;
+        let mut favorite_quicklink_urls: Vec<&str> = Vec::new();
+        for (_, app) in &ranked {
+            if is_favorite_app(ctx.favorites, app) {
+                rows.push(RowKind::App(app.id.clone()));
+                app_rows += 1;
+            }
+        }
+        for ql in ctx.quicklinks {
+            if is_favorite_quicklink(ctx.favorites, ql) {
+                rows.push(RowKind::QuickLink(ql.label.clone(), ql.url.clone()));
+                favorite_quicklink_urls.push(ql.url.as_str());
+            }
+        }
+        for snippet in ctx.snippets {
+            if is_favorite_snippet(ctx.favorites, &snippet.name) {
+                rows.push(RowKind::Snippet {
+                    name: snippet.name.clone(),
+                    rendered: expand_snippet(&snippet.text, ctx.date),
+                });
+            }
+        }
+        for (_, app) in &ranked {
+            if app_rows >= MAX_APP_ROWS {
+                break;
+            }
+            if is_favorite_app(ctx.favorites, app) {
+                continue;
+            }
+            rows.push(RowKind::App(app.id.clone()));
+            app_rows += 1;
+        }
+        for ql in ctx.quicklinks {
+            if favorite_quicklink_urls.contains(&ql.url.as_str()) {
+                continue;
+            }
+            if favorite_quicklink_urls.len() >= MAX_QUICKLINK_ROWS_EMPTY {
+                break;
+            }
+            rows.push(RowKind::QuickLink(ql.label.clone(), ql.url.clone()));
+            favorite_quicklink_urls.push(ql.url.as_str());
+        }
+        return;
+    }
+
+    let mut merged: Vec<(i64, RowKind)> = Vec::new();
+    for (score, app) in rank_apps_scored(q, ctx.apps, ctx.usage, ctx.favorites, MAX_APP_ROWS) {
+        merged.push((score, RowKind::App(app.id.clone())));
+    }
+    let mut quicklinks: Vec<(i64, &QuickLink)> = ctx
+        .quicklinks
+        .iter()
+        .filter_map(|ql| {
+            let score = score_quicklink(q, ql)?;
+            let favorite_boost = if is_favorite_quicklink(ctx.favorites, ql) {
+                30
+            } else {
+                0
+            };
+            Some((score + favorite_boost, ql))
+        })
+        .collect();
+    quicklinks.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.label.to_lowercase().cmp(&b.1.label.to_lowercase()))
+            .then_with(|| a.1.url.cmp(&b.1.url))
+    });
+    for (score, ql) in quicklinks.into_iter().take(MAX_QUICKLINK_ROWS_EMPTY) {
+        merged.push((score, RowKind::QuickLink(ql.label.clone(), ql.url.clone())));
+    }
+    merged.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, kind) in merged {
+        rows.push(kind);
+    }
+}
+
 /// Compute the rows for the current query. Pure: snapshot in, rows out.
 ///
 /// Ordering and routing match the documented behaviour: plain queries search
 /// apps and quicklinks locally, `=`, `>` and `@` go to the engine, `/` is a
-/// plain engine search, and `?` is local BYOK AI submitted only on Enter.
+/// plain engine search, `?` is local BYOK AI submitted only on Enter, `!`
+/// expands local snippets and `~` searches local clipboard history.
 pub fn compute_rows(ctx: &RowContext<'_>) -> Vec<RowKind> {
     let query = ctx.query;
     let q = query.trim();
@@ -86,6 +190,80 @@ pub fn compute_rows(ctx: &RowContext<'_>) -> Vec<RowKind> {
                 ));
             }
         }
+        Route::Snippet => {
+            let rest = query.trim().strip_prefix('!').unwrap_or("").trim();
+            let needle = rest.to_lowercase();
+            let mut scored: Vec<(i64, &Snippet)> = Vec::new();
+            for snippet in ctx.snippets {
+                let favorite = if is_favorite_snippet(ctx.favorites, &snippet.name) {
+                    20
+                } else {
+                    0
+                };
+                if needle.is_empty() {
+                    scored.push((favorite, snippet));
+                    continue;
+                }
+                let match_score = if snippet.name == needle {
+                    300
+                } else if snippet.name.starts_with(&needle) {
+                    240
+                } else {
+                    match fuzzy_score(&needle, &snippet.name) {
+                        Some(score) => score + 150,
+                        None => continue,
+                    }
+                };
+                scored.push((match_score + favorite, snippet));
+            }
+            if scored.is_empty() {
+                let text = if ctx.snippets.is_empty() && needle.is_empty() {
+                    "No snippets yet — add snippets in Settings as  name | text  (use {date} for today's date)"
+                } else {
+                    "No matching snippet — use !name, or add snippets in Settings"
+                };
+                rows.push(RowKind::Status(text.to_string()));
+            } else {
+                scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+                scored.truncate(MAX_APP_ROWS);
+                for (_, snippet) in scored {
+                    rows.push(RowKind::Snippet {
+                        name: snippet.name.clone(),
+                        rendered: expand_snippet(&snippet.text, ctx.date),
+                    });
+                }
+            }
+        }
+        Route::Clipboard => {
+            if !ctx.clipboard_enabled {
+                rows.push(RowKind::Status(
+                    "Clipboard history is off — enable local text-only history in Settings (Ctrl+,)"
+                        .to_string(),
+                ));
+            } else {
+                let rest = query.trim().strip_prefix('~').unwrap_or("").trim();
+                let entries = visible_entries(ctx.clipboard_entries, rest, ctx.now);
+                if entries.is_empty() {
+                    let text = if ctx.clipboard_paused {
+                        "Clipboard history is paused — existing entries remain searchable; resume in Settings"
+                    } else if !ctx.clipboard_background_available {
+                        "Clipboard history is empty — on GNOME Wayland background capture is unavailable; use Settings → Capture current clipboard while Keyriven is focused"
+                    } else {
+                        "No clipboard history matches — copy text while Keyriven is running, or capture it in Settings"
+                    };
+                    rows.push(RowKind::Status(text.to_string()));
+                } else {
+                    for entry in entries.into_iter().take(MAX_APP_ROWS) {
+                        rows.push(RowKind::Clipboard {
+                            id: entry.id.clone(),
+                            text: entry.text.clone(),
+                            pinned: entry.pinned,
+                            source: entry.source.clone(),
+                        });
+                    }
+                }
+            }
+        }
         Route::Engine => {
             for item in ctx.engine_items {
                 rows.push(RowKind::Engine(item.clone()));
@@ -96,7 +274,7 @@ pub fn compute_rows(ctx: &RowContext<'_>) -> Vec<RowKind> {
             if let Some(notice) = ctx.engine_notice {
                 rows.push(RowKind::Status(notice.to_string()));
             }
-            for app in rank_apps(q, ctx.apps, ctx.usage, MAX_APP_ROWS) {
+            for (_, app) in rank_apps_scored(q, ctx.apps, ctx.usage, ctx.favorites, MAX_APP_ROWS) {
                 rows.push(RowKind::App(app.id.clone()));
             }
         }
@@ -115,7 +293,9 @@ pub fn compute_rows(ctx: &RowContext<'_>) -> Vec<RowKind> {
                     if let Some(notice) = ctx.engine_notice {
                         rows.push(RowKind::Status(notice.to_string()));
                     }
-                    for app in rank_apps(plain, ctx.apps, ctx.usage, MAX_APP_ROWS) {
+                    for (_, app) in
+                        rank_apps_scored(plain, ctx.apps, ctx.usage, ctx.favorites, MAX_APP_ROWS)
+                    {
                         rows.push(RowKind::App(app.id.clone()));
                     }
                 }
@@ -128,27 +308,12 @@ pub fn compute_rows(ctx: &RowContext<'_>) -> Vec<RowKind> {
             }
         }
         Route::Local => {
-            for app in rank_apps(q, ctx.apps, ctx.usage, MAX_APP_ROWS) {
-                rows.push(RowKind::App(app.id.clone()));
-            }
-            if q.is_empty() {
-                for ql in ctx.quicklinks.iter().take(MAX_QUICKLINK_ROWS_EMPTY) {
-                    rows.push(RowKind::QuickLink(ql.label.clone(), ql.url.clone()));
-                }
-            } else {
-                for ql in ctx.quicklinks {
-                    if crate::search::fuzzy_score(q, &ql.label).is_some()
-                        || crate::search::fuzzy_score(q, &ql.url).is_some()
-                    {
-                        rows.push(RowKind::QuickLink(ql.label.clone(), ql.url.clone()));
-                    }
-                }
-            }
+            local_rows(q, ctx, &mut rows);
         }
     }
     if rows.is_empty() {
         rows.push(RowKind::Status(
-            "No results — try an app name, /file, =2+2, >command, @tool, or ? a question"
+            "No results — try an app name, /file, =2+2, >command, @tool, ? question, !snippet or ~clipboard"
                 .to_string(),
         ));
     }
@@ -233,6 +398,7 @@ pub enum RowIcon {
 const WEB_ICONS: &[&str] = &["web-browser-symbolic"];
 const TEXT_ICONS: &[&str] = &["text-x-generic-symbolic"];
 const RUN_ICONS: &[&str] = &["system-run-symbolic"];
+const CLIPBOARD_ICONS: &[&str] = &["edit-paste-symbolic", "edit-paste"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowCopy {
@@ -320,6 +486,56 @@ pub fn row_copy(kind: &RowKind, apps: &[AppEntry]) -> RowCopy {
                 action,
             }
         }
+        RowKind::Snippet { name, rendered } => {
+            let title = format!("!{name}");
+            let preview = snippet_preview(rendered, 72);
+            let subtitle = format!("Snippet · {preview}");
+            let meta = Some("Copy");
+            let action = Some(EnterAction::Copy);
+            RowCopy {
+                icon: RowIcon::Monogram("!".to_string()),
+                accessible: accessible_label(&title, Some(&subtitle), meta, action),
+                title,
+                subtitle: Some(subtitle),
+                subtitle_wrap: false,
+                meta,
+                action,
+            }
+        }
+        RowKind::Clipboard {
+            text,
+            pinned,
+            source,
+            ..
+        } => {
+            let title = text
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or(text.as_str())
+                .trim()
+                .chars()
+                .take(120)
+                .collect::<String>();
+            let subtitle = if *pinned {
+                "Clipboard · pinned".to_string()
+            } else {
+                format!("Clipboard · {source}")
+            };
+            let meta = Some("Copy");
+            let action = Some(EnterAction::Copy);
+            RowCopy {
+                icon: RowIcon::Symbolic {
+                    candidates: CLIPBOARD_ICONS,
+                    fallback: "≡".to_string(),
+                },
+                accessible: accessible_label(&title, Some(&subtitle), meta, action),
+                title,
+                subtitle: Some(subtitle),
+                subtitle_wrap: false,
+                meta,
+                action,
+            }
+        }
         RowKind::Engine(item) => {
             let (icon, action) = match item.action {
                 Action::Copy => (RowIcon::Monogram("=".to_string()), EnterAction::Copy),
@@ -397,6 +613,164 @@ pub fn row_copy(kind: &RowKind, apps: &[AppEntry]) -> RowCopy {
     }
 }
 
+/// One entry in the contextual action panel (Tab on a result). Actions are
+/// non-destructive and map to local launch/copy/preview/favorite operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextAction {
+    pub id: &'static str,
+    pub label: &'static str,
+}
+
+pub fn is_file_engine_item(item: &EngineItem) -> bool {
+    item.action == Action::Display
+        && (item.subtitle == "File" || item.subtitle.starts_with("File · "))
+}
+
+/// Favorite key for a result row, if the row can be favorited.
+pub fn favorite_target(kind: &RowKind, apps: &[AppEntry]) -> Option<(&'static str, String)> {
+    match kind {
+        RowKind::App(id) => {
+            let _ = apps;
+            Some(("app", id.clone()))
+        }
+        RowKind::QuickLink(_, url) => Some(("quicklink", url.clone())),
+        RowKind::Snippet { name, .. } => Some(("snippet", name.clone())),
+        _ => None,
+    }
+}
+
+/// Contextual actions for the selected row. Never returns destructive actions
+/// (no delete/clear/shell run); file rows expose open/reveal/copy path and
+/// calculator/AI rows expose copy.
+pub fn context_actions(
+    kind: &RowKind,
+    apps: &[AppEntry],
+    favorites: &[FavoriteRef],
+) -> Vec<ContextAction> {
+    let favorite_action = |favorite: bool| ContextAction {
+        id: if favorite {
+            "remove_favorite"
+        } else {
+            "add_favorite"
+        },
+        label: if favorite {
+            "Remove from Favorites"
+        } else {
+            "Add to Favorites"
+        },
+    };
+    match kind {
+        RowKind::App(id) => {
+            let app = apps.iter().find(|app| &app.id == id);
+            let favorite = app.is_some_and(|app| is_favorite_app(favorites, app));
+            vec![
+                ContextAction {
+                    id: "open_app",
+                    label: "Open",
+                },
+                favorite_action(favorite),
+            ]
+        }
+        RowKind::QuickLink(label, url) => {
+            let quicklink = QuickLink {
+                label: label.clone(),
+                url: url.clone(),
+                alias: String::new(),
+            };
+            let favorite = is_favorite_quicklink(favorites, &quicklink);
+            vec![
+                ContextAction {
+                    id: "open_url",
+                    label: "Open link",
+                },
+                ContextAction {
+                    id: "copy_url",
+                    label: "Copy URL",
+                },
+                favorite_action(favorite),
+            ]
+        }
+        RowKind::Snippet { name, .. } => {
+            let favorite = is_favorite_snippet(favorites, name);
+            vec![
+                ContextAction {
+                    id: "copy",
+                    label: "Copy snippet",
+                },
+                ContextAction {
+                    id: "preview",
+                    label: "Preview",
+                },
+                favorite_action(favorite),
+            ]
+        }
+        RowKind::Clipboard { pinned, .. } => vec![
+            ContextAction {
+                id: "copy",
+                label: "Copy item",
+            },
+            ContextAction {
+                id: "preview",
+                label: "Preview",
+            },
+            ContextAction {
+                id: if *pinned {
+                    "unpin_clipboard"
+                } else {
+                    "pin_clipboard"
+                },
+                label: if *pinned { "Unpin" } else { "Pin" },
+            },
+        ],
+        RowKind::Engine(item) => match item.action {
+            Action::Copy => vec![ContextAction {
+                id: "copy",
+                label: if item.subtitle == "Calculator" {
+                    "Copy result"
+                } else {
+                    "Copy"
+                },
+            }],
+            Action::Display if is_file_engine_item(item) => vec![
+                ContextAction {
+                    id: "open_file",
+                    label: "Open",
+                },
+                ContextAction {
+                    id: "reveal_file",
+                    label: "Reveal in folder",
+                },
+                ContextAction {
+                    id: "copy_path",
+                    label: "Copy path",
+                },
+            ],
+            Action::Display => vec![
+                ContextAction {
+                    id: "copy",
+                    label: "Copy output",
+                },
+                ContextAction {
+                    id: "preview",
+                    label: "Preview",
+                },
+            ],
+            Action::Confirm => Vec::new(),
+        },
+        RowKind::AiAnswer(_) => vec![
+            ContextAction {
+                id: "copy",
+                label: "Copy answer",
+            },
+            ContextAction {
+                id: "preview",
+                label: "View answer",
+            },
+        ],
+        RowKind::AiSubmit | RowKind::Status(_) => Vec::new(),
+    }
+}
+
 /// Prefix help content. Every entry mirrors the routing table in
 /// `docs/desktop.md`; examples are real inputs and keycaps are literal keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -432,6 +806,16 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         title: "Ask AI on Enter",
         example: "? explain this",
     },
+    HelpEntry {
+        key: "!",
+        title: "Snippet, copies on Enter",
+        example: "!sig",
+    },
+    HelpEntry {
+        key: "~",
+        title: "Local clipboard history",
+        example: "~ report",
+    },
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -448,6 +832,10 @@ pub const HELP_SHORTCUTS: &[HelpShortcut] = &[
     HelpShortcut {
         keycap: "↵",
         label: "Action",
+    },
+    HelpShortcut {
+        keycap: "Tab",
+        label: "Actions",
     },
     HelpShortcut {
         keycap: "Esc",
@@ -498,10 +886,12 @@ mod tests {
             QuickLink {
                 label: "GitHub".to_string(),
                 url: "https://github.com".to_string(),
+                alias: "gh".to_string(),
             },
             QuickLink {
                 label: "Docs".to_string(),
                 url: "https://example.com/docs".to_string(),
+                alias: "docs".to_string(),
             },
         ]
     }
@@ -523,6 +913,14 @@ mod tests {
             engine_pending: false,
             engine_notice: None,
             ai_pending: false,
+            snippets: &[],
+            favorites: &[],
+            clipboard_entries: &[],
+            clipboard_enabled: false,
+            clipboard_paused: false,
+            clipboard_background_available: true,
+            now: 1_760_000_000,
+            date: "2026-12-22",
         };
         let rows = compute_rows(&ctx);
         assert_eq!(
@@ -554,6 +952,14 @@ mod tests {
             engine_pending: false,
             engine_notice: None,
             ai_pending: false,
+            snippets: &[],
+            favorites: &[],
+            clipboard_entries: &[],
+            clipboard_enabled: false,
+            clipboard_paused: false,
+            clipboard_background_available: true,
+            now: 1_760_000_000,
+            date: "2026-12-22",
         };
         assert_eq!(
             compute_rows(&ctx),
@@ -570,6 +976,14 @@ mod tests {
             engine_pending: false,
             engine_notice: None,
             ai_pending: false,
+            snippets: &[],
+            favorites: &[],
+            clipboard_entries: &[],
+            clipboard_enabled: false,
+            clipboard_paused: false,
+            clipboard_background_available: true,
+            now: 1_760_000_000,
+            date: "2026-12-22",
         };
         let rows = compute_rows(&ctx);
         assert_eq!(rows[0], RowKind::Engine(items[0].clone()));
@@ -584,6 +998,14 @@ mod tests {
             engine_pending: true,
             engine_notice: Some("Engine unavailable: missing"),
             ai_pending: false,
+            snippets: &[],
+            favorites: &[],
+            clipboard_entries: &[],
+            clipboard_enabled: false,
+            clipboard_paused: false,
+            clipboard_background_available: true,
+            now: 1_760_000_000,
+            date: "2026-12-22",
         };
         let rows = compute_rows(&ctx);
         assert!(rows.contains(&RowKind::Status("Asking engine…".to_string())));
@@ -599,6 +1021,14 @@ mod tests {
             engine_pending: false,
             engine_notice: None,
             ai_pending: false,
+            snippets: &[],
+            favorites: &[],
+            clipboard_entries: &[],
+            clipboard_enabled: false,
+            clipboard_paused: false,
+            clipboard_background_available: true,
+            now: 1_760_000_000,
+            date: "2026-12-22",
         };
         assert_eq!(compute_rows(&ctx)[0], RowKind::Engine(items[0].clone()));
         let ctx = RowContext {
@@ -610,6 +1040,14 @@ mod tests {
             engine_pending: false,
             engine_notice: None,
             ai_pending: false,
+            snippets: &[],
+            favorites: &[],
+            clipboard_entries: &[],
+            clipboard_enabled: false,
+            clipboard_paused: false,
+            clipboard_background_available: true,
+            now: 1_760_000_000,
+            date: "2026-12-22",
         };
         let rows = compute_rows(&ctx);
         assert_eq!(rows.len(), 1);
@@ -625,6 +1063,14 @@ mod tests {
             engine_pending: false,
             engine_notice: None,
             ai_pending: false,
+            snippets: &[],
+            favorites: &[],
+            clipboard_entries: &[],
+            clipboard_enabled: false,
+            clipboard_paused: false,
+            clipboard_background_available: true,
+            now: 1_760_000_000,
+            date: "2026-12-22",
         };
         assert_eq!(compute_rows(&ctx), vec![RowKind::AiSubmit]);
         let ctx = RowContext {
@@ -653,6 +1099,14 @@ mod tests {
             engine_pending: false,
             engine_notice: None,
             ai_pending: false,
+            snippets: &[],
+            favorites: &[],
+            clipboard_entries: &[],
+            clipboard_enabled: false,
+            clipboard_paused: false,
+            clipboard_background_available: true,
+            now: 1_760_000_000,
+            date: "2026-12-22",
         };
         let rows = compute_rows(&ctx);
         assert_eq!(rows.len(), 1);
@@ -803,7 +1257,7 @@ mod tests {
 
     #[test]
     fn help_entries_cover_every_prefix_with_real_examples() {
-        for prefix in ["/", "=", ">", "@", "?"] {
+        for prefix in ["/", "=", ">", "@", "?", "!", "~"] {
             let entry = HELP_ENTRIES
                 .iter()
                 .find(|e| e.key == prefix)
@@ -811,7 +1265,7 @@ mod tests {
             assert!(entry.example.starts_with(prefix));
             assert!(!entry.title.is_empty());
         }
-        assert_eq!(HELP_ENTRIES.len(), 5);
+        assert_eq!(HELP_ENTRIES.len(), 7);
         assert!(HELP_SHORTCUTS
             .iter()
             .any(|s| s.keycap == "Esc" && s.label == "Close"));
@@ -837,5 +1291,201 @@ mod tests {
         assert_eq!(ROW_MIN_HEIGHT + 2 * ROW_V_MARGIN, 52);
         assert_eq!(VISIBLE_ROWS, 6);
         assert_eq!(CARD_WIDTH, 660);
+    }
+    #[test]
+    fn favorites_quicklink_alias_and_snippets_route_in_presentation() {
+        let apps = vec![
+            app("Calculator", "Calculator", "Do math"),
+            app("Files", "Files", "Browse"),
+        ];
+        let usage = HashMap::new();
+        let qls = quicklinks();
+        let snippets = vec![crate::snippets::Snippet {
+            name: "sig".to_string(),
+            text: "Regards {date}".to_string(),
+        }];
+        let favorites = vec![
+            FavoriteRef {
+                kind: "app".to_string(),
+                key: "Files.desktop".to_string(),
+            },
+            FavoriteRef {
+                kind: "quicklink".to_string(),
+                key: "https://github.com".to_string(),
+            },
+            FavoriteRef {
+                kind: "snippet".to_string(),
+                key: "sig".to_string(),
+            },
+        ];
+        let ctx = RowContext {
+            query: "",
+            apps: &apps,
+            usage: &usage,
+            quicklinks: &qls,
+            snippets: &snippets,
+            favorites: &favorites,
+            clipboard_entries: &[],
+            clipboard_enabled: false,
+            clipboard_paused: false,
+            clipboard_background_available: true,
+            now: 1_760_000_000,
+            date: "2026-12-22",
+            engine_items: &[],
+            engine_pending: false,
+            engine_notice: None,
+            ai_pending: false,
+        };
+        let rows = compute_rows(&ctx);
+        assert_eq!(rows[0], RowKind::App("Files.desktop".to_string()));
+        assert_eq!(
+            rows[1],
+            RowKind::QuickLink("GitHub".to_string(), "https://github.com".to_string())
+        );
+        assert_eq!(
+            rows[2],
+            RowKind::Snippet {
+                name: "sig".to_string(),
+                rendered: "Regards 2026-12-22".to_string()
+            }
+        );
+        assert!(rows.contains(&RowKind::App("Calculator.desktop".to_string())));
+
+        // Quicklink alias `gh` resolves locally and never reaches the engine.
+        let alias_ctx = RowContext { query: "gh", ..ctx };
+        let alias_rows = compute_rows(&alias_ctx);
+        assert_eq!(
+            alias_rows[0],
+            RowKind::QuickLink("GitHub".to_string(), "https://github.com".to_string())
+        );
+
+        // `!sig` previews and copies expanded text (no shell, no engine).
+        let snippet_ctx = RowContext {
+            query: "!sig",
+            ..ctx
+        };
+        let snippet_rows = compute_rows(&snippet_ctx);
+        assert_eq!(
+            snippet_rows,
+            vec![RowKind::Snippet {
+                name: "sig".to_string(),
+                rendered: "Regards 2026-12-22".to_string()
+            }]
+        );
+        let copy = row_copy(&snippet_rows[0], &apps);
+        assert_eq!(copy.action, Some(EnterAction::Copy));
+        assert!(copy.subtitle.unwrap_or_default().contains("Snippet"));
+        let alias_missing = compute_rows(&RowContext {
+            query: "!nope",
+            ..ctx
+        });
+        assert!(
+            matches!(&alias_missing[0], RowKind::Status(text) if text.contains("No matching snippet"))
+        );
+    }
+
+    #[test]
+    fn clipboard_route_is_opt_in_bounded_and_searchable() {
+        let base = RowContext {
+            query: "~",
+            apps: &[],
+            usage: &HashMap::new(),
+            quicklinks: &[],
+            snippets: &[],
+            favorites: &[],
+            clipboard_entries: &[],
+            clipboard_enabled: false,
+            clipboard_paused: false,
+            clipboard_background_available: false,
+            now: 1_760_000_000,
+            date: "2026-12-22",
+            engine_items: &[],
+            engine_pending: false,
+            engine_notice: None,
+            ai_pending: false,
+        };
+        let off = compute_rows(&base);
+        assert!(matches!(&off[0], RowKind::Status(text) if text.contains("off")));
+
+        let entries = vec![
+            crate::clipboard::ClipboardEntry {
+                id: "c1".to_string(),
+                text: "old secret-free note".to_string(),
+                pinned: true,
+                created_at: 1_759_999_000,
+                source: "x11".to_string(),
+            },
+            crate::clipboard::ClipboardEntry {
+                id: "c2".to_string(),
+                text: "expired old entry".to_string(),
+                pinned: false,
+                created_at: 1_000,
+                source: "x11".to_string(),
+            },
+        ];
+        let on = RowContext {
+            clipboard_entries: &entries,
+            clipboard_enabled: true,
+            ..base
+        };
+        let rows = compute_rows(&on);
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(&rows[0], RowKind::Clipboard { id, pinned: true, .. } if id == "c1"));
+        let copy = row_copy(&rows[0], &[]);
+        assert_eq!(copy.action, Some(EnterAction::Copy));
+        assert!(copy.subtitle.unwrap_or_default().contains("pinned"));
+
+        let web = RowContext { query: "~", ..on };
+        let wayland_empty = RowContext {
+            clipboard_entries: &[],
+            ..web
+        };
+        let note = compute_rows(&wayland_empty);
+        assert!(matches!(&note[0], RowKind::Status(text) if text.contains("Wayland")));
+    }
+
+    #[test]
+    fn context_actions_cover_files_calculator_ai_and_never_destructive() {
+        let apps = vec![app("Files", "Files", "Browse")];
+        let file_item = item(
+            "report.pdf",
+            "File · Documents",
+            Action::Display,
+            "/home/me/report.pdf",
+        );
+        let file_actions = context_actions(&RowKind::Engine(file_item), &apps, &[]);
+        assert_eq!(
+            file_actions.iter().map(|a| a.id).collect::<Vec<_>>(),
+            vec!["open_file", "reveal_file", "copy_path"]
+        );
+        let calc_item = item("4", "Calculator", Action::Copy, "4");
+        let calc_actions = context_actions(&RowKind::Engine(calc_item), &apps, &[]);
+        assert_eq!(
+            calc_actions.iter().map(|a| a.id).collect::<Vec<_>>(),
+            vec!["copy"]
+        );
+        assert_eq!(calc_actions[0].label, "Copy result");
+        let ai_actions = context_actions(&RowKind::AiAnswer("answer".to_string()), &apps, &[]);
+        assert_eq!(ai_actions[0].id, "copy");
+        assert_eq!(ai_actions[0].label, "Copy answer");
+        let snippet_actions = context_actions(
+            &RowKind::Snippet {
+                name: "sig".to_string(),
+                rendered: "text".to_string(),
+            },
+            &apps,
+            &[],
+        );
+        assert!(snippet_actions.iter().any(|a| a.id == "preview"));
+        let confirm_item = item("Run?", "rm -rf x", Action::Confirm, "act_1");
+        assert!(context_actions(&RowKind::Engine(confirm_item), &apps, &[]).is_empty());
+        for actions in [&file_actions, &calc_actions, &ai_actions, &snippet_actions] {
+            for action in actions.iter() {
+                assert!(!matches!(
+                    action.id,
+                    "delete" | "clear" | "remove" | "run" | "shell"
+                ));
+            }
+        }
     }
 }

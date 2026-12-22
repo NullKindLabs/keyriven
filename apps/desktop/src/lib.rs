@@ -5,11 +5,13 @@
 pub mod ai;
 pub mod autostart;
 pub mod catalog;
+pub mod clipboard;
 pub mod engine;
 pub mod first_run;
 pub mod present;
 pub mod search;
 pub mod settings;
 pub mod shortcut;
+pub mod snippets;
 pub mod theme;
 pub mod ui;
