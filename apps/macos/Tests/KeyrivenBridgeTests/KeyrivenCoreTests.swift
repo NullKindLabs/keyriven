@@ -267,4 +267,163 @@ final class KeyrivenCoreTests: XCTestCase {
         let response = try core.search(query: "", files: [], filesReady: true, now: 1_760_000_000)
         return response.results.filter { $0.resultKind == .app }
     }
+    func testPersonalizationFavoritesAliasesSnippetsAndContextActionsStayLocal() throws {
+        let usage = temporaryUsagePath("features")
+        defer { try? FileManager.default.removeItem(at: usage.deletingLastPathComponent()) }
+        let core = try KeyrivenCore(usagePath: usage.path)
+        try core.setCatalog(sampleApps())
+
+        let prefs = CorePersonalization(
+            favorites: [CoreFavorite(kind: "app", key: "/Applications/Safari.app")],
+            quicklinks: [CoreQuicklink(label: "GitHub", url: "https://github.com", alias: "gh")],
+            snippets: [CoreSnippet(name: "sig", text: "Regards {date}")],
+            clipboardEnabled: true,
+            clipboardPaused: false,
+            clipboardExclusions: ["password="]
+        )
+        let saved = try core.setPersonalization(prefs)
+        XCTAssertEqual(saved.quicklinks.first?.alias, "gh")
+        XCTAssertTrue(saved.clipboardEnabled)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: usage.deletingLastPathComponent()
+            .appendingPathComponent("personalization.json").path))
+
+        let empty = try core.search(query: "", files: [], filesReady: true, now: 1_760_000_000)
+        XCTAssertEqual(empty.results.first?.title, "Safari")
+
+        let alias = try core.search(query: "gh", files: [], filesReady: true, now: 1_760_000_000)
+        XCTAssertEqual(alias.results.first?.resultKind, .quicklink)
+        XCTAssertEqual(alias.results.first?.resultAction, .openUrl)
+        XCTAssertEqual(alias.results.first?.value, "https://github.com")
+
+        let snippet = try core.search(
+            query: "!sig",
+            files: [],
+            filesReady: true,
+            now: 1_760_000_000,
+            date: "2026-12-22"
+        )
+        XCTAssertEqual(snippet.mode, "snippet")
+        XCTAssertEqual(snippet.results.first?.resultKind, .snippet)
+        XCTAssertEqual(snippet.results.first?.resultAction, .copy)
+        XCTAssertEqual(snippet.results.first?.value, "Regards 2026-12-22")
+        XCTAssertNil(snippet.fileQuery)
+
+        // Persisted locally and reloaded by a fresh session.
+        let reloaded = try KeyrivenCore(usagePath: usage.path)
+        try reloaded.setCatalog(sampleApps())
+        let reloadedSnippet = try reloaded.search(
+            query: "!sig",
+            files: [],
+            filesReady: true,
+            now: 1_760_000_000,
+            date: "2026-12-22"
+        )
+        XCTAssertEqual(reloadedSnippet.results.first?.value, "Regards 2026-12-22")
+        let reloadedAlias = try reloaded.search(query: "gh", files: [], filesReady: true, now: 1_760_000_000)
+        XCTAssertEqual(reloadedAlias.results.first?.value, "https://github.com")
+
+        var invalid = try reloaded.personalization()
+        invalid.quicklinks.append(CoreQuicklink(label: "Bad", url: "javascript:alert(1)", alias: "bad"))
+        XCTAssertThrowsError(try reloaded.setPersonalization(invalid))
+        XCTAssertEqual(try reloaded.personalization().quicklinks.first?.url, "https://github.com")
+
+        let toggled = try reloaded.toggleFavorite(kind: "quicklink", key: "https://github.com")
+        XCTAssertTrue(toggled.favorite)
+        XCTAssertTrue(toggled.personalization.favorites.contains {
+            $0.kind == "quicklink" && $0.key == "https://github.com"
+        })
+        let untoggled = try reloaded.toggleFavorite(kind: "quicklink", key: "https://github.com")
+        XCTAssertFalse(untoggled.favorite)
+
+        let calc = try reloaded.search(query: "= 2+2", files: [], filesReady: true, now: 1_760_000_000)
+        let calcResult = try XCTUnwrap(calc.results.first)
+        let calcActions = reloaded.contextActions(for: calcResult, favorite: false)
+        XCTAssertEqual(calcActions.map(\.kind), ["copy"])
+        XCTAssertEqual(calcActions.first?.label, "Copy result")
+
+        let appResult = try XCTUnwrap(reloaded.search(query: "safari", files: [], filesReady: true, now: 1_760_000_000).results.first)
+        let appActions = reloaded.contextActions(for: appResult, favorite: false)
+        XCTAssertTrue(appActions.contains { $0.kind == "open_app" })
+        XCTAssertTrue(appActions.contains { $0.kind == "add_favorite" })
+        XCTAssertFalse(appActions.contains { ["delete", "clear", "run", "shell"].contains($0.kind) })
+
+        try reloaded.setFiles([
+            CoreFile(path: "/Users/demo/report.pdf", subtitle: "File · Documents"),
+        ])
+        let fileResult = try XCTUnwrap(reloaded.search(
+            query: "/report",
+            files: [],
+            filesReady: true,
+            useIndexedFiles: true,
+            now: 1_760_000_000
+        ).results.first)
+        let fileActions = reloaded.contextActions(for: fileResult, favorite: false)
+        XCTAssertEqual(fileActions.map(\.kind), ["open_file", "reveal_file", "copy_path"])
+    }
+
+    func testClipboardHistoryIsOptInBoundedPrivateAndPausable() throws {
+        let usage = temporaryUsagePath("clipboard")
+        defer { try? FileManager.default.removeItem(at: usage.deletingLastPathComponent()) }
+        let core = try KeyrivenCore(usagePath: usage.path)
+        let now = UInt64(Date().timeIntervalSince1970)
+
+        let disabled = core.clipboardRecord(text: "hello", source: "macos", now: now)
+        XCTAssertFalse(disabled.recorded)
+        XCTAssertEqual(disabled.reason, "disabled")
+
+        var prefs = try core.personalization()
+        prefs.clipboardEnabled = true
+        prefs.clipboardExclusions = ["password="]
+        _ = try core.setPersonalization(prefs)
+
+        let sensitive = core.clipboardRecord(text: "secret", source: "macos", sensitive: true, now: now)
+        XCTAssertFalse(sensitive.recorded)
+        XCTAssertEqual(sensitive.reason, "platform-sensitive")
+        let excluded = core.clipboardRecord(text: "password=hunter2", source: "macos", now: now)
+        XCTAssertEqual(excluded.reason, "excluded")
+        let recorded = core.clipboardRecord(text: "hello clipboard local note", source: "macos", now: now)
+        XCTAssertTrue(recorded.recorded)
+        let id = try XCTUnwrap(recorded.id)
+
+        var list = try core.clipboardList(query: "clipboard")
+        XCTAssertTrue(list.enabled)
+        XCTAssertEqual(list.entries.count, 1)
+        XCTAssertEqual(list.entries.first?.text, "hello clipboard local note")
+        XCTAssertEqual(list.entries.first?.pinned, false)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: usage.deletingLastPathComponent()
+            .appendingPathComponent("clipboard-history.json").path))
+
+        try core.clipboardPin(id: id, pinned: true)
+        list = try core.clipboardList()
+        XCTAssertEqual(list.entries.first?.pinned, true)
+
+        prefs = try core.personalization()
+        prefs.clipboardPaused = true
+        _ = try core.setPersonalization(prefs)
+        let paused = core.clipboardRecord(text: "while paused", source: "macos", now: now + 1)
+        XCTAssertEqual(paused.reason, "paused")
+        XCTAssertEqual(try core.clipboardList().entries.count, 1)
+
+        // Reloaded session keeps pinned history and searches via `~` locally.
+        let reloaded = try KeyrivenCore(usagePath: usage.path)
+        XCTAssertEqual(try reloaded.clipboardList().entries.first?.pinned, true)
+        let search = try reloaded.search(query: "~ clipboard", files: [], filesReady: true, now: now + 2)
+        XCTAssertEqual(search.mode, "clipboard")
+        XCTAssertEqual(search.results.first?.resultAction, .copy)
+        XCTAssertEqual(search.results.first?.value, "hello clipboard local note")
+        let actions = reloaded.contextActions(for: try XCTUnwrap(search.results.first), favorite: false)
+        XCTAssertTrue(actions.contains { $0.kind == "copy" })
+        XCTAssertTrue(actions.contains { $0.kind == "preview" })
+
+        XCTAssertTrue(try reloaded.clipboardDelete(id: id))
+        XCTAssertTrue(try reloaded.clipboardList().entries.isEmpty)
+        prefs = try reloaded.personalization()
+        prefs.clipboardPaused = false
+        _ = try reloaded.setPersonalization(prefs)
+        let another = reloaded.clipboardRecord(text: "a", source: "macos", now: now + 3)
+        XCTAssertTrue(another.recorded)
+        XCTAssertEqual(try reloaded.clipboardClear(), 1)
+        XCTAssertTrue(try reloaded.clipboardList().entries.isEmpty)
+    }
+
 }

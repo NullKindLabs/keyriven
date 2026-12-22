@@ -15,6 +15,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private let hotkeyManager = HotkeyManager()
     private let hotkeyStore = HotkeyPreferenceStore()
     private var settingsWindowController: SettingsWindowController?
+    private var launcherSettingsController: LauncherSettingsWindowController?
+    private var clipboardHistoryController: ClipboardHistoryWindowController?
     private let singleInstance = SingleInstance()
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
@@ -139,6 +141,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         hotkeyManager.stop()
         settingsWindowController?.close()
         settingsWindowController = nil
+        launcherSettingsController?.close()
+        launcherSettingsController = nil
+        clipboardHistoryController?.close()
+        clipboardHistoryController = nil
         controller?.shutdown()
         monitor?.shutdown()
         monitor = nil
@@ -185,6 +191,20 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         mainMenu.addItem(appItem)
         let appMenu = NSMenu()
         appMenu.addItem(Self.makeSettingsMenuItem(target: self))
+        let snippetsItem = NSMenuItem(
+            title: "Snippets & Quicklinks…",
+            action: #selector(openSnippetsAndQuicklinks(_:)),
+            keyEquivalent: ""
+        )
+        snippetsItem.target = self
+        appMenu.addItem(snippetsItem)
+        let clipboardItem = NSMenuItem(
+            title: "Clipboard History…",
+            action: #selector(openClipboardHistory(_:)),
+            keyEquivalent: ""
+        )
+        clipboardItem.target = self
+        appMenu.addItem(clipboardItem)
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(
             withTitle: "Hide Keyriven",
@@ -244,6 +264,20 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         monitorItem.target = self
         menu.addItem(monitorItem)
         menu.addItem(Self.makeSettingsMenuItem(target: self))
+        let snippetsItem = NSMenuItem(
+            title: "Snippets & Quicklinks…",
+            action: #selector(openSnippetsAndQuicklinks(_:)),
+            keyEquivalent: ""
+        )
+        snippetsItem.target = self
+        menu.addItem(snippetsItem)
+        let clipboardItem = NSMenuItem(
+            title: "Clipboard History…",
+            action: #selector(openClipboardHistory(_:)),
+            keyEquivalent: ""
+        )
+        clipboardItem.target = self
+        menu.addItem(clipboardItem)
         menu.addItem(NSMenuItem.separator())
         let quitItem = NSMenuItem(title: "Quit Keyriven", action: #selector(quitFromMenu(_:)), keyEquivalent: "")
         quitItem.target = self
@@ -296,6 +330,34 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             settingsWindowController = settings
         }
         settingsWindowController?.present()
+    }
+
+    @objc func openSnippetsAndQuicklinks(_ sender: Any?) {
+        guard let core = core else { return }
+        controller?.hidePalette()
+        if launcherSettingsController == nil {
+            launcherSettingsController = LauncherSettingsWindowController(
+                core: core,
+                onChanged: { [weak self] in
+                    self?.controller?.reloadPersonalization()
+                }
+            )
+        }
+        launcherSettingsController?.present()
+    }
+
+    @objc func openClipboardHistory(_ sender: Any?) {
+        guard let core = core else { return }
+        controller?.hidePalette()
+        if clipboardHistoryController == nil {
+            clipboardHistoryController = ClipboardHistoryWindowController(
+                core: core,
+                onChanged: { [weak self] in
+                    self?.controller?.reloadPersonalization()
+                }
+            )
+        }
+        clipboardHistoryController?.present()
     }
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {

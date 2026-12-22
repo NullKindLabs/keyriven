@@ -61,6 +61,9 @@ public enum CoreResultKind: String {
     case file
     case calculator
     case ai
+    case snippet
+    case quicklink
+    case clipboard
     case hint
 }
 
@@ -68,6 +71,7 @@ public enum CoreAction: String {
     case launchApp = "launch_app"
     case openFile = "open_file"
     case askAi = "ask_ai"
+    case openUrl = "open_url"
     case copy
     case none
 }
@@ -282,6 +286,227 @@ public enum KeyrivenAi {
     }
 }
 
+public struct CoreFavorite: Codable, Equatable {
+    public var kind: String
+    public var key: String
+
+    public init(kind: String, key: String) {
+        self.kind = kind
+        self.key = key
+    }
+}
+
+public struct CoreQuicklink: Codable, Equatable {
+    public var label: String
+    public var url: String
+    public var alias: String
+
+    public init(label: String, url: String, alias: String = "") {
+        self.label = label
+        self.url = url
+        self.alias = alias
+    }
+}
+
+public struct CoreSnippet: Codable, Equatable {
+    public var name: String
+    public var text: String
+
+    public init(name: String, text: String) {
+        self.name = name
+        self.text = text
+    }
+}
+
+public struct CorePersonalization: Codable, Equatable {
+    public var favorites: [CoreFavorite]
+    public var quicklinks: [CoreQuicklink]
+    public var snippets: [CoreSnippet]
+    public var clipboardEnabled: Bool
+    public var clipboardPaused: Bool
+    public var clipboardExclusions: [String]
+
+    public init(
+        favorites: [CoreFavorite] = [],
+        quicklinks: [CoreQuicklink] = [],
+        snippets: [CoreSnippet] = [],
+        clipboardEnabled: Bool = false,
+        clipboardPaused: Bool = false,
+        clipboardExclusions: [String] = []
+    ) {
+        self.favorites = favorites
+        self.quicklinks = quicklinks
+        self.snippets = snippets
+        self.clipboardEnabled = clipboardEnabled
+        self.clipboardPaused = clipboardPaused
+        self.clipboardExclusions = clipboardExclusions
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        favorites = try container.decodeIfPresent([CoreFavorite].self, forKey: .favorites) ?? []
+        quicklinks = try container.decodeIfPresent([CoreQuicklink].self, forKey: .quicklinks) ?? []
+        snippets = try container.decodeIfPresent([CoreSnippet].self, forKey: .snippets) ?? []
+        clipboardEnabled = try container.decodeIfPresent(Bool.self, forKey: .clipboardEnabled) ?? false
+        clipboardPaused = try container.decodeIfPresent(Bool.self, forKey: .clipboardPaused) ?? false
+        clipboardExclusions = try container.decodeIfPresent([String].self, forKey: .clipboardExclusions) ?? []
+    }
+}
+
+public struct CoreContextAction: Codable, Equatable {
+    public var id: String
+    public var label: String
+    public var kind: String
+
+    public init(id: String, label: String, kind: String) {
+        self.id = id
+        self.label = label
+        self.kind = kind
+    }
+}
+
+public struct CoreClipboardEntry: Codable, Equatable, Identifiable {
+    public var id: String
+    public var text: String
+    public var pinned: Bool
+    public var createdAt: UInt64
+    public var source: String
+
+    public init(id: String, text: String, pinned: Bool, createdAt: UInt64, source: String) {
+        self.id = id
+        self.text = text
+        self.pinned = pinned
+        self.createdAt = createdAt
+        self.source = source
+    }
+}
+
+public struct CoreClipboardList: Equatable {
+    public var enabled: Bool
+    public var paused: Bool
+    public var entries: [CoreClipboardEntry]
+    public var totalBytes: Int
+    public var maxEntries: Int
+    public var maxItemBytes: Int
+    public var maxTotalBytes: Int
+    public var retentionDays: Int
+
+    public init(
+        enabled: Bool,
+        paused: Bool,
+        entries: [CoreClipboardEntry],
+        totalBytes: Int,
+        maxEntries: Int,
+        maxItemBytes: Int,
+        maxTotalBytes: Int,
+        retentionDays: Int
+    ) {
+        self.enabled = enabled
+        self.paused = paused
+        self.entries = entries
+        self.totalBytes = totalBytes
+        self.maxEntries = maxEntries
+        self.maxItemBytes = maxItemBytes
+        self.maxTotalBytes = maxTotalBytes
+        self.retentionDays = retentionDays
+    }
+}
+
+public struct CoreClipboardRecordOutcome: Equatable {
+    public var recorded: Bool
+    public var reason: String?
+    public var id: String?
+
+    public var message: String {
+        if recorded { return "Captured clipboard text" }
+        switch reason {
+        case "disabled": return "Clipboard history is off"
+        case "paused": return "Clipboard capture is paused"
+        case "platform-sensitive": return "Clipboard content is marked sensitive; not captured"
+        case "excluded": return "Clipboard text matched an exclusion"
+        case "too_large": return "Clipboard text is too large to save"
+        case "empty", "not_text": return "Clipboard has no plain text"
+        case "bounds": return "Clipboard history is full of pinned items"
+        default: return "Clipboard text was not captured"
+        }
+    }
+}
+
+private struct PersonalizationEnvelope: Decodable {
+    let ok: Bool
+    let personalization: CorePersonalization?
+    let error: String?
+}
+
+private struct FavoriteToggleEnvelope: Decodable {
+    let ok: Bool
+    let favorite: Bool?
+    let personalization: CorePersonalization?
+    let error: String?
+}
+
+private struct ContextActionsEnvelope: Decodable {
+    let ok: Bool
+    let actions: [CoreContextAction]?
+    let error: String?
+}
+
+private struct ClipboardRecordEnvelope: Decodable {
+    let ok: Bool
+    let recorded: Bool?
+    let reason: String?
+    let id: String?
+    let error: String?
+}
+
+private struct ClipboardListEnvelope: Decodable {
+    let ok: Bool
+    let enabled: Bool?
+    let paused: Bool?
+    let entries: [CoreClipboardEntry]?
+    let totalBytes: Int?
+    let maxEntries: Int?
+    let maxItemBytes: Int?
+    let maxTotalBytes: Int?
+    let retentionDays: Int?
+    let error: String?
+}
+
+private struct ClipboardDeleteEnvelope: Decodable {
+    let ok: Bool
+    let deleted: Bool?
+    let error: String?
+}
+
+private struct ClipboardCountEnvelope: Decodable {
+    let ok: Bool
+    let cleared: Int?
+    let error: String?
+}
+
+private struct SimpleOkEnvelope: Decodable {
+    let ok: Bool
+    let error: String?
+}
+
+private struct PersonalizationPayload: Encodable {
+    let data: CorePersonalization
+
+    func encode(to encoder: Encoder) throws {
+        try data.encode(to: encoder)
+    }
+}
+
+private struct ContextActionRequestPayload: Encodable {
+    let kind: String
+    let action: String
+    let favorite: Bool
+}
+
+private struct ClipboardQueryPayload: Encodable {
+    let query: String
+}
+
 private struct SearchRequestPayload: Encodable {
     let query: String
     let files: [CoreFile]
@@ -289,6 +514,7 @@ private struct SearchRequestPayload: Encodable {
     let useIndexedFiles: Bool
     let maxResults: Int
     let now: UInt64
+    let date: String
 }
 
 private struct CatalogPayload: Encodable {
@@ -348,7 +574,8 @@ public final class KeyrivenCore {
         filesReady: Bool = true,
         useIndexedFiles: Bool = false,
         maxResults: Int = 6,
-        now: UInt64 = UInt64(Date().timeIntervalSince1970)
+        now: UInt64 = UInt64(Date().timeIntervalSince1970),
+        date: String = ""
     ) throws -> CoreSearchResponse {
         let payload = SearchRequestPayload(
             query: query,
@@ -356,7 +583,8 @@ public final class KeyrivenCore {
             filesReady: filesReady,
             useIndexedFiles: useIndexedFiles,
             maxResults: maxResults,
-            now: now
+            now: now,
+            date: date
         )
         let json = try Self.encode(payload)
         guard let raw = json.withCString({ keyriven_core_search(handle, $0) }) else {
@@ -397,6 +625,209 @@ public final class KeyrivenCore {
         now: UInt64 = UInt64(Date().timeIntervalSince1970)
     ) -> Bool {
         recordUse(kind: result.kind, value: result.value, now: now)
+    }
+
+    /// Current local date formatted as YYYY-MM-DD for `{date}` snippets.
+    public static func localDateString(_ date: Date = Date()) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = TimeZone.current
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: date)
+    }
+
+    public func personalization() throws -> CorePersonalization {
+        guard let raw = keyriven_core_personalization_get(handle) else {
+            throw KeyrivenCoreError.callFailed("personalization_get")
+        }
+        defer { keyriven_core_string_free(raw) }
+        let text = String(cString: raw)
+        guard let data = text.data(using: .utf8),
+              let envelope = try? JSONDecoder().decode(PersonalizationEnvelope.self, from: data),
+              envelope.ok,
+              let value = envelope.personalization
+        else {
+            throw KeyrivenCoreError.callFailed("personalization_get")
+        }
+        return value
+    }
+
+    @discardableResult
+    public func setPersonalization(_ value: CorePersonalization) throws -> CorePersonalization {
+        let json = try Self.encode(PersonalizationPayload(data: value))
+        guard let raw = json.withCString({ keyriven_core_personalization_set(handle, $0) }) else {
+            throw KeyrivenCoreError.callFailed("personalization_set")
+        }
+        defer { keyriven_core_string_free(raw) }
+        let text = String(cString: raw)
+        guard let data = text.data(using: .utf8),
+              let envelope = try? JSONDecoder().decode(PersonalizationEnvelope.self, from: data)
+        else {
+            throw KeyrivenCoreError.callFailed("personalization_set")
+        }
+        guard envelope.ok, let saved = envelope.personalization else {
+            throw KeyrivenAiFailure(envelope.error ?? "Settings could not be saved")
+        }
+        return saved
+    }
+
+    public func toggleFavorite(
+        kind: String,
+        key: String
+    ) throws -> (favorite: Bool, personalization: CorePersonalization) {
+        guard let raw = kind.withCString({ kindPtr in
+            key.withCString({ keyPtr in
+                keyriven_core_favorite_toggle(handle, kindPtr, keyPtr)
+            })
+        }) else {
+            throw KeyrivenCoreError.callFailed("favorite_toggle")
+        }
+        defer { keyriven_core_string_free(raw) }
+        let text = String(cString: raw)
+        guard let data = text.data(using: .utf8),
+              let envelope = try? JSONDecoder().decode(FavoriteToggleEnvelope.self, from: data)
+        else {
+            throw KeyrivenCoreError.callFailed("favorite_toggle")
+        }
+        guard envelope.ok,
+              let favorite = envelope.favorite,
+              let personalization = envelope.personalization
+        else {
+            throw KeyrivenAiFailure(envelope.error ?? "Favorite could not be updated")
+        }
+        return (favorite, personalization)
+    }
+
+    public func contextActions(for result: CoreResult, favorite: Bool) -> [CoreContextAction] {
+        let payload = ContextActionRequestPayload(
+            kind: result.kind,
+            action: result.action,
+            favorite: favorite
+        )
+        guard let data = try? JSONEncoder().encode(payload),
+              let json = String(data: data, encoding: .utf8),
+              let raw = json.withCString({ keyriven_core_context_actions($0) })
+        else {
+            return []
+        }
+        defer { keyriven_core_string_free(raw) }
+        let text = String(cString: raw)
+        guard let responseData = text.data(using: .utf8),
+              let envelope = try? JSONDecoder().decode(ContextActionsEnvelope.self, from: responseData),
+              envelope.ok,
+              let actions = envelope.actions
+        else {
+            return []
+        }
+        return actions
+    }
+
+    @discardableResult
+    public func clipboardRecord(
+        text: String,
+        source: String = "macos",
+        sensitive: Bool = false,
+        now: UInt64 = UInt64(Date().timeIntervalSince1970)
+    ) -> CoreClipboardRecordOutcome {
+        guard let raw = text.withCString({ textPtr in
+            source.withCString({ sourcePtr in
+                keyriven_core_clipboard_record(
+                    handle,
+                    textPtr,
+                    sourcePtr,
+                    sensitive ? 1 : 0,
+                    now
+                )
+            })
+        }) else {
+            return CoreClipboardRecordOutcome(recorded: false, reason: "unavailable", id: nil)
+        }
+        defer { keyriven_core_string_free(raw) }
+        let json = String(cString: raw)
+        guard let data = json.data(using: .utf8),
+              let envelope = try? JSONDecoder().decode(ClipboardRecordEnvelope.self, from: data),
+              envelope.ok
+        else {
+            return CoreClipboardRecordOutcome(recorded: false, reason: "unavailable", id: nil)
+        }
+        return CoreClipboardRecordOutcome(
+            recorded: envelope.recorded ?? false,
+            reason: envelope.reason,
+            id: envelope.id
+        )
+    }
+
+    public func clipboardList(query: String = "") throws -> CoreClipboardList {
+        let json = try Self.encode(ClipboardQueryPayload(query: query))
+        guard let raw = json.withCString({ keyriven_core_clipboard_list(handle, $0) }) else {
+            throw KeyrivenCoreError.callFailed("clipboard_list")
+        }
+        defer { keyriven_core_string_free(raw) }
+        let text = String(cString: raw)
+        guard let data = text.data(using: .utf8),
+              let envelope = try? JSONDecoder().decode(ClipboardListEnvelope.self, from: data),
+              envelope.ok
+        else {
+            throw KeyrivenAiFailure("Clipboard history is unavailable")
+        }
+        return CoreClipboardList(
+            enabled: envelope.enabled ?? false,
+            paused: envelope.paused ?? false,
+            entries: envelope.entries ?? [],
+            totalBytes: envelope.totalBytes ?? 0,
+            maxEntries: envelope.maxEntries ?? 100,
+            maxItemBytes: envelope.maxItemBytes ?? 65_536,
+            maxTotalBytes: envelope.maxTotalBytes ?? 1_048_576,
+            retentionDays: envelope.retentionDays ?? 7
+        )
+    }
+
+    public func clipboardPin(id: String, pinned: Bool) throws {
+        guard let raw = id.withCString({
+            keyriven_core_clipboard_pin(handle, $0, pinned ? 1 : 0)
+        }) else {
+            throw KeyrivenCoreError.callFailed("clipboard_pin")
+        }
+        defer { keyriven_core_string_free(raw) }
+        let text = String(cString: raw)
+        guard let data = text.data(using: .utf8),
+              let envelope = try? JSONDecoder().decode(SimpleOkEnvelope.self, from: data),
+              envelope.ok
+        else {
+            throw KeyrivenAiFailure("Clipboard entry could not be updated")
+        }
+    }
+
+    public func clipboardDelete(id: String) throws -> Bool {
+        guard let raw = id.withCString({ keyriven_core_clipboard_delete(handle, $0) }) else {
+            throw KeyrivenCoreError.callFailed("clipboard_delete")
+        }
+        defer { keyriven_core_string_free(raw) }
+        let text = String(cString: raw)
+        guard let data = text.data(using: .utf8),
+              let envelope = try? JSONDecoder().decode(ClipboardDeleteEnvelope.self, from: data),
+              envelope.ok
+        else {
+            throw KeyrivenAiFailure("Clipboard entry could not be deleted")
+        }
+        return envelope.deleted ?? false
+    }
+
+    @discardableResult
+    public func clipboardClear() throws -> Int {
+        guard let raw = keyriven_core_clipboard_clear(handle) else {
+            throw KeyrivenCoreError.callFailed("clipboard_clear")
+        }
+        defer { keyriven_core_string_free(raw) }
+        let text = String(cString: raw)
+        guard let data = text.data(using: .utf8),
+              let envelope = try? JSONDecoder().decode(ClipboardCountEnvelope.self, from: data),
+              envelope.ok
+        else {
+            throw KeyrivenAiFailure("Clipboard history could not be cleared")
+        }
+        return envelope.cleared ?? 0
     }
 
     private static func encode<T: Encodable>(_ value: T) throws -> String {
