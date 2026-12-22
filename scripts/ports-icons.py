@@ -1,164 +1,34 @@
 #!/usr/bin/env python3
 """Generate the Keyriven app icons for macOS (.icns) and Windows (.ico).
 
-Pure standard-library script (no Pillow). Renders one 2048px master with
-analytic signed-distance shapes, downsamples it, then packs PNG-based ICNS and
-ICO containers. Deterministic: re-running yields byte-identical icons.
+Rasterizes the vector master `apps/desktop/data/keyriven.svg` at every icon
+size, then packs PNG-based ICNS and ICO containers. The master is rendered
+with librsvg + cairo through Python's standard-library `ctypes` bindings (no
+third-party Python packages needed when librsvg and cairo are installed);
+`cairosvg` and the `rsvg-convert` CLI are supported as fallbacks. Rendering
+each size directly from the vector keeps the 16 px icon crisp and preserves
+the transparent rounded tile corners. Re-running yields byte-identical icons
+for the same SVG and librsvg/cairo versions.
 """
 
 from __future__ import annotations
 
-import math
+import ctypes
+import ctypes.util
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+SVG_PATH = ROOT / "apps/desktop/data/keyriven.svg"
 ICNS_PATH = ROOT / "apps/macos/Resources/AppIcon.icns"
 ICO_PATH = ROOT / "apps/windows/src/Keyriven.App/Assets/Keyriven.ico"
 
-MASTER = 2048
 ICON_SIZES = (16, 32, 48, 64, 128, 256, 512, 1024)
-
-
-def smoothstep(edge0: float, edge1: float, value: float) -> float:
-    if edge0 == edge1:
-        return 0.0 if value < edge0 else 1.0
-    t = max(0.0, min(1.0, (value - edge0) / (edge1 - edge0)))
-    return t * t * (3.0 - 2.0 * t)
-
-
-def rounded_box_sdf(px: float, py: float, half: float, radius: float) -> float:
-    qx = abs(px) - (half - radius)
-    qy = abs(py) - (half - radius)
-    outside = math.hypot(max(qx, 0.0), max(qy, 0.0))
-    inside = min(max(qx, qy), 0.0)
-    return outside + inside - radius
-
-
-def capsule_sdf(px: float, py: float, ax: float, ay: float, bx: float, by: float, radius: float) -> float:
-    pax, pay = px - ax, py - ay
-    bax, bay = bx - ax, by - ay
-    denom = bax * bax + bay * bay
-    h = max(0.0, min(1.0, (pax * bax + pay * bay) / denom))
-    return math.hypot(pax - bax * h, pay - bay * h) - radius
-
-
-def sparkle_alpha(dx: float, dy: float, radius: float, thickness: float) -> float:
-    ax, ay = abs(dx), abs(dy)
-    if ax > radius or ay > radius:
-        return 0.0
-    arm_x = abs(dy) <= thickness * (1.0 - min(1.0, ax / radius))
-    arm_y = abs(dx) <= thickness * (1.0 - min(1.0, ay / radius))
-    return 1.0 if (arm_x or arm_y) else 0.0
-
-
-def blend(base: tuple[float, float, float, float], top: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
-    sr, sg, sb, sa = top
-    dr, dg, db, da = base
-    out_a = sa + da * (1.0 - sa)
-    if out_a <= 0.0:
-        return (0.0, 0.0, 0.0, 0.0)
-    out_r = (sr * sa + dr * da * (1.0 - sa)) / out_a
-    out_g = (sg * sa + dg * da * (1.0 - sa)) / out_a
-    out_b = (sb * sa + db * da * (1.0 - sa)) / out_a
-    return (out_r, out_g, out_b, out_a)
-
-
-def render_master(size: int = MASTER) -> list[list[tuple[int, int, int, int]]]:
-    soft = 1.6 / size
-    pixels: list[list[tuple[int, int, int, int]]] = []
-    for y in range(size):
-        row: list[tuple[int, int, int, int]] = []
-        v = (y + 0.5) / size
-        for x in range(size):
-            u = (x + 0.5) / size
-
-            # Background rounded square with a soft diagonal gradient.
-            bg_alpha = 1.0 - smoothstep(-soft, soft, rounded_box_sdf(u - 0.5, v - 0.5, 0.455, 0.205))
-            if bg_alpha <= 0.0:
-                row.append((0, 0, 0, 0))
-                continue
-            t = max(0.0, min(1.0, 0.58 * u + 0.42 * v))
-            r = 143.0 + (86.0 - 143.0) * t
-            g = 125.0 + (68.0 - 125.0) * t
-            b = 250.0 + (196.0 - 250.0) * t
-            highlight = max(0.0, 1.0 - math.hypot(u - 0.28, v - 0.18) / 0.62) * 0.10
-            r += (255.0 - r) * highlight
-            g += (255.0 - g) * highlight
-            b += (255.0 - b) * highlight
-            color = (r, g, b, bg_alpha)
-
-            # Lens fill, white ring and handle.
-            lens_dx, lens_dy = u - 0.425, v - 0.425
-            lens_dist = math.hypot(lens_dx, lens_dy)
-            lens_fill = 1.0 - smoothstep(0.118 - soft, 0.118 + soft, lens_dist)
-            color = blend(color, (255.0, 255.0, 255.0, 0.14 * lens_fill * bg_alpha))
-
-            ring = smoothstep(0.122 - soft, 0.122 + soft, lens_dist) * (
-                1.0 - smoothstep(0.200 - soft, 0.200 + soft, lens_dist)
-            )
-            if ring > 0.0:
-                color = blend(color, (255.0, 255.0, 255.0, ring * bg_alpha))
-
-            handle = 1.0 - smoothstep(0.050 - soft, 0.050 + soft,
-                                       capsule_sdf(u, v, 0.592, 0.592, 0.765, 0.765, 0.0))
-            if handle > 0.0:
-                color = blend(color, (255.0, 255.0, 255.0, handle * bg_alpha))
-
-            # Small four-point sparkle at the upper right.
-            spark = sparkle_alpha(u - 0.735, v - 0.255, 0.095, 0.019)
-            if spark > 0.0:
-                color = blend(color, (255.0, 255.0, 255.0, spark * 0.95 * bg_alpha))
-
-            row.append((
-                max(0, min(255, int(round(color[0])))),
-                max(0, min(255, int(round(color[1])))),
-                max(0, min(255, int(round(color[2])))),
-                max(0, min(255, int(round(color[3] * 255.0)))),
-            ))
-        pixels.append(row)
-    return pixels
-
-
-def downsample(pixels: list[list[tuple[int, int, int, int]]], target: int) -> list[list[tuple[int, int, int, int]]]:
-    source = len(pixels)
-    if target == source:
-        return pixels
-    result: list[list[tuple[int, int, int, int]]] = []
-    ratio = source / target
-    for ty in range(target):
-        y0 = int(round(ty * ratio))
-        y1 = max(y0 + 1, int(round((ty + 1) * ratio)))
-        row: list[tuple[int, int, int, int]] = []
-        for tx in range(target):
-            x0 = int(round(tx * ratio))
-            x1 = max(x0 + 1, int(round((tx + 1) * ratio)))
-            alpha_sum = 0.0
-            red_sum = green_sum = blue_sum = 0.0
-            count = 0
-            for sy in range(y0, min(y1, source)):
-                source_row = pixels[sy]
-                for sx in range(x0, min(x1, source)):
-                    r, g, b, a = source_row[sx]
-                    af = a / 255.0
-                    alpha_sum += af
-                    red_sum += r * af
-                    green_sum += g * af
-                    blue_sum += b * af
-                    count += 1
-            if count == 0 or alpha_sum <= 0.0:
-                row.append((0, 0, 0, 0))
-                continue
-            row.append((
-                max(0, min(255, int(round(red_sum / alpha_sum)))),
-                max(0, min(255, int(round(green_sum / alpha_sum)))),
-                max(0, min(255, int(round(blue_sum / alpha_sum)))),
-                max(0, min(255, int(round(alpha_sum / count * 255.0)))),
-            ))
-        result.append(row)
-    return result
 
 
 def encode_png(pixels: list[list[tuple[int, int, int, int]]]) -> bytes:
@@ -180,6 +50,147 @@ def encode_png(pixels: list[list[tuple[int, int, int, int]]]) -> bytes:
         + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
         + chunk(b"IEND", b"")
     )
+
+
+class _RsvgRectangle(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_double),
+        ("y", ctypes.c_double),
+        ("width", ctypes.c_double),
+        ("height", ctypes.c_double),
+    ]
+
+
+class _GError(ctypes.Structure):
+    _fields_ = [
+        ("domain", ctypes.c_uint32),
+        ("code", ctypes.c_int),
+        ("message", ctypes.c_char_p),
+    ]
+
+
+class _LibrsvgCairo:
+    """Minimal ctypes binding for librsvg's Cairo renderer."""
+
+    def __init__(self) -> None:
+        rsvg_name = ctypes.util.find_library("rsvg-2")
+        cairo_name = ctypes.util.find_library("cairo")
+        if not rsvg_name or not cairo_name:
+            raise OSError("librsvg-2 and cairo shared libraries were not found")
+        self.rsvg = ctypes.CDLL(rsvg_name)
+        self.cairo = ctypes.CDLL(cairo_name)
+        self.rsvg.rsvg_handle_new_from_file.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+        self.rsvg.rsvg_handle_new_from_file.restype = ctypes.c_void_p
+        self.rsvg.rsvg_handle_render_document.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(_RsvgRectangle),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        self.rsvg.rsvg_handle_render_document.restype = ctypes.c_int
+        self.cairo.cairo_image_surface_create.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        self.cairo.cairo_image_surface_create.restype = ctypes.c_void_p
+        self.cairo.cairo_create.argtypes = [ctypes.c_void_p]
+        self.cairo.cairo_create.restype = ctypes.c_void_p
+        self.cairo.cairo_surface_flush.argtypes = [ctypes.c_void_p]
+        self.cairo.cairo_image_surface_get_data.argtypes = [ctypes.c_void_p]
+        self.cairo.cairo_image_surface_get_data.restype = ctypes.c_void_p
+        self.cairo.cairo_image_surface_get_stride.argtypes = [ctypes.c_void_p]
+        self.cairo.cairo_image_surface_get_stride.restype = ctypes.c_int
+        self.cairo.cairo_destroy.argtypes = [ctypes.c_void_p]
+        self.cairo.cairo_surface_destroy.argtypes = [ctypes.c_void_p]
+
+    @staticmethod
+    def _error_message(error: ctypes.c_void_p) -> str:
+        if not error.value:
+            return "unknown error"
+        return ctypes.cast(error, ctypes.POINTER(_GError)).contents.message.decode("utf-8", "replace")
+
+    def render(self, svg_path: Path, size: int) -> list[list[tuple[int, int, int, int]]]:
+        error = ctypes.c_void_p()
+        handle = self.rsvg.rsvg_handle_new_from_file(str(svg_path).encode(), ctypes.byref(error))
+        if not handle:
+            raise RuntimeError(f"librsvg could not load {svg_path}: {self._error_message(error)}")
+        surface = self.cairo.cairo_image_surface_create(0, size, size)  # CAIRO_FORMAT_ARGB32
+        if not surface:
+            raise RuntimeError("cairo could not allocate an image surface")
+        context = self.cairo.cairo_create(surface)
+        viewport = _RsvgRectangle(0.0, 0.0, float(size), float(size))
+        try:
+            ok = self.rsvg.rsvg_handle_render_document(handle, context, ctypes.byref(viewport), ctypes.byref(error))
+            if not ok:
+                raise RuntimeError(f"librsvg could not render {svg_path}: {self._error_message(error)}")
+            self.cairo.cairo_surface_flush(surface)
+            stride = self.cairo.cairo_image_surface_get_stride(surface)
+            data = self.cairo.cairo_image_surface_get_data(surface)
+            raw = ctypes.string_at(data, stride * size)
+        finally:
+            self.cairo.cairo_destroy(context)
+            self.cairo.cairo_surface_destroy(surface)
+            if handle:
+                # rsvg_handle_new_from_file returns a GObject; release it directly.
+                gobject_name = ctypes.util.find_library("gobject-2.0")
+                if gobject_name:
+                    gobject = ctypes.CDLL(gobject_name)
+                    gobject.g_object_unref.argtypes = [ctypes.c_void_p]
+                    gobject.g_object_unref(handle)
+        rows: list[list[tuple[int, int, int, int]]] = []
+        for y in range(size):
+            offset = y * stride
+            row: list[tuple[int, int, int, int]] = []
+            for x in range(size):
+                b, g, r, a = raw[offset + 4 * x : offset + 4 * x + 4]
+                if a == 0:
+                    row.append((0, 0, 0, 0))
+                elif a == 255:
+                    row.append((r, g, b, 255))
+                else:
+                    row.append((
+                        min(255, int(round(r * 255.0 / a))),
+                        min(255, int(round(g * 255.0 / a))),
+                        min(255, int(round(b * 255.0 / a))),
+                        a,
+                    ))
+            rows.append(row)
+        return rows
+
+
+def _render_with_cairosvg(svg_path: Path, size: int) -> bytes:
+    import cairosvg  # type: ignore
+
+    return cairosvg.svg2png(url=str(svg_path), output_width=size, output_height=size)
+
+
+def _render_with_cli(svg_path: Path, size: int) -> bytes:
+    rsvg_convert = shutil.which("rsvg-convert")
+    if not rsvg_convert:
+        raise OSError("rsvg-convert was not found")
+    with tempfile.NamedTemporaryFile(suffix=".png") as tmp:
+        subprocess.run(
+            [rsvg_convert, "--width", str(size), "--height", str(size), "--output", tmp.name, str(svg_path)],
+            check=True,
+        )
+        return Path(tmp.name).read_bytes()
+
+
+def render_pngs(svg_path: Path, sizes: tuple[int, ...] = ICON_SIZES) -> dict[int, bytes]:
+    try:
+        backend = _LibrsvgCairo()
+    except OSError:
+        backend = None
+    if backend is not None:
+        return {size: encode_png(backend.render(svg_path, size)) for size in sizes}
+    try:
+        return {size: _render_with_cairosvg(svg_path, size) for size in sizes}
+    except (ImportError, OSError):
+        pass
+    try:
+        return {size: _render_with_cli(svg_path, size) for size in sizes}
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(
+            "error: rendering keyriven.svg needs librsvg + cairo (Python ctypes), "
+            "the cairosvg module, or the rsvg-convert CLI"
+        ) from exc
 
 
 def build_icns(pngs: dict[int, bytes]) -> bytes:
@@ -220,12 +231,12 @@ def build_ico(pngs: dict[int, bytes]) -> bytes:
 
 
 def main() -> int:
-    print(f"rendering {MASTER}px master...", flush=True)
-    master = render_master(MASTER)
-    pngs: dict[int, bytes] = {}
+    if not SVG_PATH.is_file():
+        print(f"error: missing vector source {SVG_PATH}", file=sys.stderr)
+        return 1
+    print(f"rendering icon sizes from {SVG_PATH.relative_to(ROOT)}...", flush=True)
+    pngs = render_pngs(SVG_PATH)
     for size in ICON_SIZES:
-        pixels = downsample(master, size)
-        pngs[size] = encode_png(pixels)
         print(f"  rendered {size}px ({len(pngs[size])} bytes)")
 
     ICNS_PATH.parent.mkdir(parents=True, exist_ok=True)
