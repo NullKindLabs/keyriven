@@ -25,14 +25,14 @@ Open Keyriven and type. Use <kbd>↑</kbd> <kbd>↓</kbd> to navigate, <kbd>Ente
 - `? explain this` — Ask your own OpenAI-compatible provider on Enter (BYOK, optional; Linux, macOS and Windows).
 
 On **macOS**, type `monitor` to [check your Linux computer over SSH](docs/monitor.md).<br>
-On **Linux**, run `> whoami` after confirmation. On all platforms, [connect your own AI provider](docs/desktop.md#byok-ai--queries) (macOS/Windows: [platform guide](docs/ports.md#byok-ai--queries-macos-and-windows)).
+On **Linux**, run `> whoami` after confirmation. On all platforms, [connect your own AI provider](docs/desktop.md#byok-ai--queries) (macOS/Windows: [platform guide](docs/ports.md#byok-ai--queries-macos-and-windows)); [OpenCode Go](docs/opencode-go.md) Chat Completions models are supported with documented client headers.
 
 ---
 
-[Linux guide](docs/desktop.md) · [macOS and Windows guide](docs/ports.md) · [MCP tools](docs/engine.md) · [MIT License](LICENSE)
+[Linux guide](docs/desktop.md) · [macOS and Windows guide](docs/ports.md) · [OpenCode Go](docs/opencode-go.md) · [MCP tools](docs/engine.md) · [MIT License](LICENSE)
 
-[mac]: https://github.com/prakhar-1005/keyriven/releases/download/v0.1.0-alpha.6/Keyriven-0.1.0-alpha.6-macos-universal-unsigned.dmg
-[win]: https://github.com/prakhar-1005/keyriven/releases/download/v0.1.0-alpha.6/Keyriven-0.1.0-alpha.6-windows-x64-unsigned.zip
-[deb]: https://github.com/prakhar-1005/keyriven/releases/download/v0.1.0-alpha.6/keyriven_0.1.0-alpha.6_amd64.deb
-[app]: https://github.com/prakhar-1005/keyriven/releases/download/v0.1.0-alpha.6/keyriven-0.1.0-alpha.6-x86_64.AppImage
-[releases]: https://github.com/prakhar-1005/keyriven/releases/tag/v0.1.0-alpha.6
+[mac]: https://github.com/prakhar-1005/keyriven/releases/download/v0.1.0-alpha.7/Keyriven-0.1.0-alpha.7-macos-universal-unsigned.dmg
+[win]: https://github.com/prakhar-1005/keyriven/releases/download/v0.1.0-alpha.7/Keyriven-0.1.0-alpha.7-windows-x64-unsigned.zip
+[deb]: https://github.com/prakhar-1005/keyriven/releases/download/v0.1.0-alpha.7/keyriven_0.1.0-alpha.7_amd64.deb
+[app]: https://github.com/prakhar-1005/keyriven/releases/download/v0.1.0-alpha.7/keyriven-0.1.0-alpha.7-x86_64.AppImage
+[releases]: https://github.com/prakhar-1005/keyriven/releases/tag/v0.1.0-alpha.7

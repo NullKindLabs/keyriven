@@ -336,11 +336,15 @@ protocol AiRequesting: AnyObject {
 /// contacted. Response bodies are bounded before parsing.
 final class AiHTTPRequest: NSObject, URLSessionDataDelegate, AiCancellable, @unchecked Sendable {
     static let maxResponseBytes = 256 * 1024
+    static let maxErrorBodyBytes = 8 * 1024
 
     private var session: URLSession?
     private var task: URLSessionDataTask?
     private let completion: (Result<Data, KeyrivenAiFailure>) -> Void
     private var buffer = Data()
+    private var failureStatus: Int?
+    private var failureBody = Data()
+    private var failureBodyTooLarge = false
     private var finished = false
 
     init(
@@ -365,6 +369,7 @@ final class AiHTTPRequest: NSObject, URLSessionDataDelegate, AiCancellable, @unc
         session?.invalidateAndCancel()
         session = nil
         buffer.removeAll(keepingCapacity: false)
+        failureBody.removeAll(keepingCapacity: false)
     }
 
     func urlSession(
@@ -375,7 +380,7 @@ final class AiHTTPRequest: NSObject, URLSessionDataDelegate, AiCancellable, @unc
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         finish(.failure(KeyrivenAiFailure(
-            "AI provider returned HTTP \(response.statusCode) — check base URL, model and key"
+            KeyrivenAi.httpErrorMessage(status: response.statusCode, body: "")
         )))
         task.cancel()
         completionHandler(nil)
@@ -396,18 +401,28 @@ final class AiHTTPRequest: NSObject, URLSessionDataDelegate, AiCancellable, @unc
             completionHandler(.cancel)
             return
         }
-        guard (200...299).contains(http.statusCode) else {
-            finish(.failure(KeyrivenAiFailure(
-                "AI provider returned HTTP \(http.statusCode) — check base URL, model and key"
-            )))
-            completionHandler(.cancel)
-            return
+        if !(200...299).contains(http.statusCode) {
+            failureStatus = http.statusCode
         }
         completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard !finished else { return }
+        if let status = failureStatus {
+            if failureBodyTooLarge { return }
+            if failureBody.count + data.count > Self.maxErrorBodyBytes {
+                failureBodyTooLarge = true
+                failureBody.removeAll(keepingCapacity: false)
+                finish(.failure(KeyrivenAiFailure(
+                    KeyrivenAi.httpErrorMessage(status: status, body: "")
+                )))
+                dataTask.cancel()
+                return
+            }
+            failureBody.append(data)
+            return
+        }
         if buffer.count + data.count > Self.maxResponseBytes {
             finish(.failure(KeyrivenAiFailure("Unexpected AI response: response is too large")))
             dataTask.cancel()
@@ -418,6 +433,15 @@ final class AiHTTPRequest: NSObject, URLSessionDataDelegate, AiCancellable, @unc
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard !finished else { return }
+        if let status = failureStatus {
+            let body = failureBodyTooLarge
+                ? ""
+                : String(decoding: failureBody, as: UTF8.self)
+            finish(.failure(KeyrivenAiFailure(
+                KeyrivenAi.httpErrorMessage(status: status, body: body)
+            )))
+            return
+        }
         guard let error = error else {
             finish(.success(buffer))
             return
@@ -436,6 +460,7 @@ final class AiHTTPRequest: NSObject, URLSessionDataDelegate, AiCancellable, @unc
         guard !finished else { return }
         finished = true
         buffer.removeAll(keepingCapacity: false)
+        failureBody.removeAll(keepingCapacity: false)
         task = nil
         session?.finishTasksAndInvalidate()
         session = nil
@@ -448,11 +473,26 @@ final class AiHTTPRequest: NSObject, URLSessionDataDelegate, AiCancellable, @unc
 /// bounded responses, cancellable requests and no query history.
 final class AiClient: AiRequesting {
     static let timeoutSeconds: TimeInterval = 30
+    /// Documented client identification sent only to the official OpenCode Go
+    /// Chat Completions endpoint (mirrors shared Rust `USER_AGENT`).
+    static let userAgent = "Keyriven/0.1.0"
+    static let goSessionHeader = "x-opencode-session"
 
     private let configuration: URLSessionConfiguration
+    /// One opaque random ID per app session/conversation boundary; reused for
+    /// Go requests from this client and never persisted or logged.
+    private let goSessionId: String
 
-    init(configuration: URLSessionConfiguration = AiClient.makeConfiguration()) {
+    init(
+        configuration: URLSessionConfiguration = AiClient.makeConfiguration(),
+        goSessionId: String = AiClient.makeGoSessionId()
+    ) {
         self.configuration = configuration
+        self.goSessionId = goSessionId
+    }
+
+    static func makeGoSessionId() -> String {
+        UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     }
 
     static func makeConfiguration() -> URLSessionConfiguration {
@@ -501,6 +541,10 @@ final class AiClient: AiRequesting {
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if prepared.goEndpoint {
+            request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+            request.setValue(goSessionId, forHTTPHeaderField: Self.goSessionHeader)
+        }
         request.httpBody = Data(prepared.bodyJson.utf8)
 
         return AiHTTPRequest(request: request, configuration: configuration) { [weak self] result in

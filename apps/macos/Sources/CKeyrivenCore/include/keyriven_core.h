@@ -52,10 +52,18 @@ char *keyriven_core_ai_defaults(void);
  * Prepare one explicit `?` query. Request JSON:
  * {"query":"? ...","baseUrl":"...","model":"..."}
  * Returns an owned UTF-8 JSON object
- * {"ok":true,"question":"...","endpoint":"...","bodyJson":"..."} or
- * {"ok":false,"error":"..."}. Release with keyriven_core_string_free.
+ * {"ok":true,"question":"...","endpoint":"...","bodyJson":"...","goEndpoint":false}
+ * or {"ok":false,"error":"..."}. Release with keyriven_core_string_free.
  */
 char *keyriven_core_ai_prepare(const char *request_json);
+
+/*
+ * Describe a provider HTTP failure safely. Returns an owned UTF-8 JSON object
+ * {"ok":true,"message":"..."}. The message is bounded and never echoes the API
+ * key, question, arbitrary response text or provider message body. Release
+ * with keyriven_core_string_free.
+ */
+char *keyriven_core_ai_http_error(uint32_t status, const char *response_body);
 
 /*
  * Parse one OpenAI-compatible chat-completion response body. Returns an owned

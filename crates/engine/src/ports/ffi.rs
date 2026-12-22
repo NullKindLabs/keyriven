@@ -243,9 +243,31 @@ pub unsafe extern "C" fn keyriven_core_ai_prepare(request_json: *const c_char) -
             "question": prepared.question,
             "endpoint": prepared.endpoint,
             "bodyJson": prepared.body_json,
+            "goEndpoint": prepared.go_endpoint,
         }))
     }));
     ai_result_c_string(outcome.unwrap_or_else(|_| Err("AI request preparation failed".to_owned())))
+}
+
+/// Describe a provider HTTP failure safely. Returns
+/// `{"ok":true,"message":"..."}`; the message is bounded and never includes
+/// the API key, question, arbitrary response text or provider message body.
+/// Release with `keyriven_core_string_free`.
+///
+/// # Safety
+/// `response_body` must be NULL or a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn keyriven_core_ai_http_error(
+    status: u32,
+    response_body: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<serde_json::Value, String> {
+        let status = u16::try_from(status).unwrap_or(0);
+        let body = cstr_to_string(response_body).unwrap_or_default();
+        let message = crate::ports::ai::http_error_message(status, &body);
+        Ok(serde_json::json!({"ok": true, "message": message}))
+    }));
+    ai_result_c_string(outcome.unwrap_or_else(|_| Err("AI error message unavailable".to_owned())))
 }
 
 /// Parse one OpenAI-compatible chat-completion response body. Returns
@@ -532,12 +554,36 @@ mod tests {
             prepared["endpoint"],
             "https://api.example.com/v1/chat/completions"
         );
+        assert_eq!(prepared["goEndpoint"], false);
         let body = prepared["bodyJson"].as_str().unwrap();
         assert!(body.contains("mock-model"));
         assert!(body.contains("what is 2+2?"));
         assert!(!serde_json::to_string(&prepared)
             .unwrap()
             .contains("test-key"));
+
+        let go_request = c(&json!({
+            "query": "? hello",
+            "baseUrl": "https://opencode.ai/inference/go/openai/v1",
+            "model": "deepseek-v4.1-flash"
+        })
+        .to_string());
+        let go_prepared = owned_value(unsafe { keyriven_core_ai_prepare(go_request.as_ptr()) });
+        assert_eq!(go_prepared["ok"], true);
+        assert_eq!(go_prepared["goEndpoint"], true);
+
+        let error_body = c(
+            r#"{"error":{"type":"invalid_request_error","code":"missing_param","message":"secret question test-key"}}"#,
+        );
+        let described =
+            owned_value(unsafe { keyriven_core_ai_http_error(400, error_body.as_ptr()) });
+        assert_eq!(described["ok"], true);
+        let message = described["message"].as_str().unwrap();
+        assert!(message.contains("HTTP 400"));
+        assert!(message.contains("invalid_request_error"));
+        assert!(message.contains("missing_param"));
+        assert!(!message.contains("secret question"));
+        assert!(!message.contains("test-key"));
 
         let bad_request =
             c(&json!({"query": "? hi", "baseUrl": "ftp://x", "model": "m"}).to_string());

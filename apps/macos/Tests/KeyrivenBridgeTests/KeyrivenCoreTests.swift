@@ -97,8 +97,22 @@ final class KeyrivenCoreTests: XCTestCase {
         )
         XCTAssertEqual(prepared.question, "what is 2+2?")
         XCTAssertEqual(prepared.endpoint, "https://api.example.test/v1/chat/completions")
+        XCTAssertFalse(prepared.goEndpoint)
         XCTAssertTrue(prepared.bodyJson.contains("mock-model"))
         XCTAssertTrue(prepared.bodyJson.contains("what is 2+2?"))
+
+        let goPrepared = try KeyrivenAi.prepare(
+            query: "? hello",
+            baseUrl: "https://opencode.ai/inference/go/openai/v1",
+            model: "glm-5.3-flash"
+        )
+        XCTAssertTrue(goPrepared.goEndpoint)
+        let lookalike = try KeyrivenAi.prepare(
+            query: "? hello",
+            baseUrl: "https://opencode.ai.evil.test/inference/go/openai/v1",
+            model: "glm-5.3-flash"
+        )
+        XCTAssertFalse(lookalike.goEndpoint)
 
         let answer = try KeyrivenAi.parseResponse(
             #"{"choices":[{"message":{"role":"assistant","content":"  Mock answer: 4  "}}]}"#
@@ -113,6 +127,23 @@ final class KeyrivenCoreTests: XCTestCase {
             XCTAssertTrue(message.contains("Unexpected AI response"))
             XCTAssertFalse(message.contains("secret-question"))
         }
+        XCTAssertThrowsError(try KeyrivenAi.parseResponse(#"{"choices":"secret-question test-key"}"#)) { error in
+            let message = (error as? KeyrivenAiFailure)?.message ?? ""
+            XCTAssertTrue(message.contains("Unexpected AI response"))
+            XCTAssertFalse(message.contains("secret-question"))
+            XCTAssertFalse(message.contains("test-key"))
+        }
+
+        let diagnostic = KeyrivenAi.httpErrorMessage(
+            status: 400,
+            body: #"{"error":{"type":"invalid_request_error","code":"missing_required_parameter","message":"secret question test-key"}}"#
+        )
+        XCTAssertTrue(diagnostic.contains("HTTP 400"))
+        XCTAssertTrue(diagnostic.contains("type: invalid_request_error"))
+        XCTAssertTrue(diagnostic.contains("code: missing_required_parameter"))
+        XCTAssertLessThan(diagnostic.count, 256)
+        XCTAssertFalse(diagnostic.contains("secret question"))
+        XCTAssertFalse(diagnostic.contains("test-key"))
     }
 
     func testAppRankingAndFrecencyAreOwnedByCore() throws {

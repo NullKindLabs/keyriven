@@ -73,7 +73,13 @@ public sealed class AiTests : IDisposable
         }
     }
 
-    private sealed record CapturedRequest(string Method, string Url, string Authorization, string Body);
+    private sealed record CapturedRequest(
+        string Method,
+        string Url,
+        string Authorization,
+        string UserAgent,
+        string? OpenCodeSession,
+        string Body);
 
     private sealed class MockHttpHandler : HttpMessageHandler
     {
@@ -93,10 +99,15 @@ public sealed class AiTests : IDisposable
             var body = request.Content is null
                 ? string.Empty
                 : await request.Content.ReadAsStringAsync(cancellationToken);
+            var session = request.Headers.TryGetValues(AiClient.GoSessionHeader, out var sessionValues)
+                ? string.Join(",", sessionValues)
+                : null;
             Requests.Add(new CapturedRequest(
                 request.Method.Method,
                 request.RequestUri?.ToString() ?? string.Empty,
                 request.Headers.Authorization?.ToString() ?? string.Empty,
+                request.Headers.UserAgent.ToString(),
+                session,
                 body));
             return await _responder(request, cancellationToken);
         }
@@ -227,8 +238,105 @@ public sealed class AiTests : IDisposable
         Assert.Equal("POST", request.Method);
         Assert.Equal("https://api.example.test/v1/chat/completions", request.Url);
         Assert.Equal("Bearer test-key-do-not-leak", request.Authorization);
+        Assert.NotEqual(AiClient.UserAgent, request.UserAgent);
+        Assert.Null(request.OpenCodeSession);
         Assert.Contains("\"model\":\"mock-model\"", request.Body, StringComparison.Ordinal);
         Assert.Contains("what is 2+2?", request.Body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task GoHeadersAreScopedToOfficialEndpointAndSessionIsStable()
+    {
+        const string body = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Go answer\"}}]}";
+        var handler = new MockHttpHandler((_, _) =>
+            Task.FromResult(JsonResponse(HttpStatusCode.OK, body)));
+        using var client = new AiClient(handler);
+        var config = new AiConfig(
+            "https://opencode.ai/inference/go/openai/v1/",
+            "deepseek-v4.1-flash",
+            "test-key-do-not-leak",
+            AiKeySource.SecureStore);
+        Assert.Equal("Go answer", await client.AskAsync("? first", config));
+        Assert.Equal("Go answer", await client.AskAsync("? second", config));
+
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal(
+            "https://opencode.ai/inference/go/openai/v1/chat/completions",
+            handler.Requests[0].Url);
+        Assert.Equal(AiClient.UserAgent, handler.Requests[0].UserAgent);
+        var session = handler.Requests[0].OpenCodeSession;
+        Assert.NotNull(session);
+        Assert.Equal(32, session!.Length);
+        Assert.All(session, c => Assert.True(Uri.IsHexDigit(c)));
+        Assert.Equal(session, handler.Requests[1].OpenCodeSession);
+
+        var otherHandler = new MockHttpHandler((_, _) =>
+            Task.FromResult(JsonResponse(HttpStatusCode.OK, body)));
+        using var otherClient = new AiClient(otherHandler);
+        var otherConfig = new AiConfig(
+            "https://api.example.test/v1",
+            "glm-5.3-flash",
+            "test-key-do-not-leak",
+            AiKeySource.SecureStore);
+        Assert.Equal("Go answer", await otherClient.AskAsync("? third", otherConfig));
+        var other = Assert.Single(otherHandler.Requests);
+        Assert.NotEqual(AiClient.UserAgent, other.UserAgent);
+        Assert.Null(other.OpenCodeSession);
+
+        var lookalikeHandler = new MockHttpHandler((_, _) =>
+            Task.FromResult(JsonResponse(HttpStatusCode.OK, body)));
+        using var lookalikeClient = new AiClient(lookalikeHandler);
+        var lookalikeConfig = new AiConfig(
+            "https://opencode.ai.evil.test/inference/go/openai/v1",
+            "glm-5.3-flash",
+            "test-key-do-not-leak",
+            AiKeySource.SecureStore);
+        Assert.Equal("Go answer", await lookalikeClient.AskAsync("? fourth", lookalikeConfig));
+        var lookalike = Assert.Single(lookalikeHandler.Requests);
+        Assert.NotEqual(AiClient.UserAgent, lookalike.UserAgent);
+        Assert.Null(lookalike.OpenCodeSession);
+    }
+
+    [Fact]
+    public async Task HttpFailureDiagnosticsAreSafeBoundedAndDoNotEchoBody()
+    {
+        const string diagnosticBody =
+            "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"code\":\"missing_required_parameter\",\"message\":\"secret question test-key-do-not-leak arbitrary response text\"}}";
+        var handler = new MockHttpHandler((_, _) =>
+            Task.FromResult(JsonResponse(HttpStatusCode.BadRequest, diagnosticBody)));
+        using var client = new AiClient(handler);
+        var config = new AiConfig(
+            "https://opencode.ai/inference/go/openai/v1",
+            "glm-5.3-flash",
+            "test-key-do-not-leak",
+            AiKeySource.SecureStore);
+        var error = await Assert.ThrowsAsync<AiException>(() =>
+            client.AskAsync("? secret question", config));
+        Assert.Contains("HTTP 400", error.Message, StringComparison.Ordinal);
+        Assert.Contains("type: invalid_request_error", error.Message, StringComparison.Ordinal);
+        Assert.Contains("code: missing_required_parameter", error.Message, StringComparison.Ordinal);
+        Assert.True(error.Message.Length < 256);
+        Assert.DoesNotContain("test-key-do-not-leak", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret question", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("arbitrary response text", error.Message, StringComparison.Ordinal);
+
+        using var stringClient = new AiClient(new MockHttpHandler((_, _) =>
+            Task.FromResult(JsonResponse(HttpStatusCode.Unauthorized, "{\"error\":\"bad key secret question\"}"))));
+        var stringError = await Assert.ThrowsAsync<AiException>(() =>
+            stringClient.AskAsync("? secret question", config));
+        Assert.Contains("HTTP 401", stringError.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("bad key", stringError.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret question", stringError.Message, StringComparison.Ordinal);
+
+        var huge = "{\"error\":{\"type\":\"invalid_request_error\"}}" +
+            new string('x', AiClient.MaxErrorBodyBytes + 1);
+        using var bigClient = new AiClient(new MockHttpHandler((_, _) =>
+            Task.FromResult(JsonResponse(HttpStatusCode.BadRequest, huge))));
+        var bigError = await Assert.ThrowsAsync<AiException>(() =>
+            bigClient.AskAsync("? secret question", config));
+        Assert.Contains("HTTP 400", bigError.Message, StringComparison.Ordinal);
+        Assert.True(bigError.Message.Length < 256);
+        Assert.DoesNotContain("invalid_request_error", bigError.Message, StringComparison.Ordinal);
     }
 
     [Fact]

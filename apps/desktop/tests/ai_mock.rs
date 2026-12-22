@@ -49,9 +49,20 @@ fn mock_provider(status: u16, body: &'static str) -> (String, std::sync::mpsc::R
                 }
                 let _ = tx.send(String::from_utf8_lossy(&data[..hend + len]).to_string());
             }
-            let reason = if status == 200 { "OK" } else { "Unauthorized" };
+            let reason = match status {
+                200 => "OK",
+                302 => "Found",
+                400 => "Bad Request",
+                401 => "Unauthorized",
+                _ => "Error",
+            };
+            let location = if status == 302 {
+                "Location: http://127.0.0.1:1/unrelated\r\n"
+            } else {
+                ""
+            };
             let resp = format!(
-                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             let _ = stream.write_all(resp.as_bytes());
@@ -90,13 +101,32 @@ fn asks_mock_provider_with_bearer_key() {
         "{request}"
     );
     assert!(request.contains("what is 2+2?"), "{request}");
+    let headers = request
+        .split("\r\n\r\n")
+        .next()
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(
+        !headers.contains("x-opencode-session"),
+        "Go session header leaked to non-Go provider: {headers}"
+    );
+    assert!(
+        !headers.contains("user-agent: keyriven/"),
+        "Go User-Agent leaked to non-Go provider: {headers}"
+    );
 }
 
 #[test]
 fn http_error_is_reported_without_leaking_key() {
     let (base, _rx) = mock_provider(401, r#"{"error":"bad key"}"#);
     let err = ask(&cfg(base), "secret question").unwrap_err();
-    assert_eq!(err, AiError::HttpStatus(401));
+    match &err {
+        AiError::HttpStatus(401, message) => {
+            assert!(message.contains("HTTP 401"));
+            assert!(!message.contains("bad key"));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
     let rendered = err.to_string();
     assert!(
         !rendered.contains("test-key-do-not-leak"),
@@ -106,6 +136,41 @@ fn http_error_is_reported_without_leaking_key() {
         !rendered.contains("secret question"),
         "question leaked: {rendered}"
     );
+    assert!(!rendered.contains("bad key"), "body leaked: {rendered}");
+}
+
+#[test]
+fn http_failure_diagnostics_keep_safe_codes_only() {
+    let (base, _rx) = mock_provider(
+        400,
+        r#"{"type":"error","error":{"type":"invalid_request_error","code":"missing_required_parameter","message":"secret question test-key-do-not-leak arbitrary response text"}}"#,
+    );
+    let err = ask(&cfg(base), "secret question").unwrap_err();
+    let rendered = err.to_string();
+    assert!(rendered.contains("HTTP 400"), "{rendered}");
+    assert!(rendered.contains("invalid_request_error"), "{rendered}");
+    assert!(
+        rendered.contains("missing_required_parameter"),
+        "{rendered}"
+    );
+    assert!(rendered.len() < 256, "diagnostic not bounded: {rendered}");
+    for secret in [
+        "test-key-do-not-leak",
+        "secret question",
+        "arbitrary response text",
+    ] {
+        assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
+    }
+}
+
+#[test]
+fn redirects_are_refused_without_contacting_target() {
+    let (base, _rx) = mock_provider(302, "redirect body");
+    let err = ask(&cfg(base), "hello").unwrap_err();
+    match err {
+        AiError::HttpStatus(302, message) => assert!(message.contains("HTTP 302")),
+        other => panic!("expected HTTP 302 failure, got {other:?}"),
+    }
 }
 
 #[test]

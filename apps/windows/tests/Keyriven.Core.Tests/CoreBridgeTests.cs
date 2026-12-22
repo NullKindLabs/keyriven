@@ -127,13 +127,27 @@ public sealed class CoreBridgeTests : IDisposable
         var prepared = KeyrivenAi.Prepare("? what is 2+2?", "https://api.example.test/v1/", "mock-model");
         Assert.Equal("what is 2+2?", prepared.Question);
         Assert.Equal("https://api.example.test/v1/chat/completions", prepared.Endpoint);
+        Assert.False(prepared.GoEndpoint);
         Assert.Contains("mock-model", prepared.BodyJson, StringComparison.Ordinal);
         Assert.Contains("what is 2+2?", prepared.BodyJson, StringComparison.Ordinal);
+        var goPrepared = KeyrivenAi.Prepare(
+            "? hello",
+            "https://opencode.ai/inference/go/openai/v1",
+            "deepseek-v4.1-flash");
+        Assert.True(goPrepared.GoEndpoint);
         var answer = KeyrivenAi.ParseResponse(
             "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"  Mock answer: 4  \"}}]}");
         Assert.Equal("Mock answer: 4", answer);
         var failure = Assert.Throws<AiException>(() => KeyrivenAi.ParseResponse("not json secret-question"));
         Assert.DoesNotContain("secret-question", failure.Message, StringComparison.Ordinal);
+        var diagnostic = KeyrivenAi.HttpErrorMessage(
+            400,
+            "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"missing_required_parameter\",\"message\":\"secret question test-key\"}}");
+        Assert.Contains("HTTP 400", diagnostic, StringComparison.Ordinal);
+        Assert.Contains("type: invalid_request_error", diagnostic, StringComparison.Ordinal);
+        Assert.Contains("code: missing_required_parameter", diagnostic, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret question", diagnostic, StringComparison.Ordinal);
+        Assert.DoesNotContain("test-key", diagnostic, StringComparison.Ordinal);
         Assert.Throws<AiException>(() => KeyrivenAi.Prepare("?", "", ""));
     }
 
