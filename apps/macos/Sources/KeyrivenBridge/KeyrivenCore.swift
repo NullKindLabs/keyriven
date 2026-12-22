@@ -142,6 +142,8 @@ public struct CoreAiPrepared: Codable, Equatable {
     public var question: String
     public var endpoint: String
     public var bodyJson: String
+    /// True only for the official OpenCode Go Chat Completions endpoint.
+    public var goEndpoint: Bool
 }
 
 /// Readable error produced by the portable AI helpers. Messages never contain
@@ -170,12 +172,19 @@ private struct AiPreparedEnvelope: Decodable {
     let question: String?
     let endpoint: String?
     let bodyJson: String?
+    let goEndpoint: Bool?
     let error: String?
 }
 
 private struct AiAnswerEnvelope: Decodable {
     let ok: Bool
     let answer: String?
+    let error: String?
+}
+
+private struct AiErrorMessageEnvelope: Decodable {
+    let ok: Bool
+    let message: String?
     let error: String?
 }
 
@@ -226,7 +235,12 @@ public enum KeyrivenAi {
         else {
             throw KeyrivenAiFailure(envelope.error ?? "AI request could not be prepared")
         }
-        return CoreAiPrepared(question: question, endpoint: endpoint, bodyJson: bodyJson)
+        return CoreAiPrepared(
+            question: question,
+            endpoint: endpoint,
+            bodyJson: bodyJson,
+            goEndpoint: envelope.goEndpoint ?? false
+        )
     }
 
     public static func parseResponse(_ body: String) throws -> String {
@@ -244,6 +258,27 @@ public enum KeyrivenAi {
             throw KeyrivenAiFailure(envelope.error ?? "Unexpected AI response")
         }
         return answer
+    }
+
+    /// Safe, bounded HTTP failure description from the shared core. Only short
+    /// provider error type/code tokens may be appended; raw body, key, question
+    /// and provider message text are never echoed.
+    public static func httpErrorMessage(status: Int, body: String) -> String {
+        let fallback = "AI provider returned HTTP \(status) — check base URL, model and key"
+        guard status >= 0, status <= Int(UInt32.max) else { return fallback }
+        guard let raw = body.withCString({
+            keyriven_core_ai_http_error(UInt32(status), $0)
+        }) else {
+            return fallback
+        }
+        defer { keyriven_core_string_free(raw) }
+        guard let envelope = try? JSONDecoder().decode(
+            AiErrorMessageEnvelope.self,
+            from: Data(String(cString: raw).utf8)
+        ), envelope.ok, let message = envelope.message, !message.isEmpty else {
+            return fallback
+        }
+        return message
     }
 }
 

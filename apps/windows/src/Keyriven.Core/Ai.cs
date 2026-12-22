@@ -17,7 +17,7 @@ public sealed class AiException : Exception
 
 public sealed record CoreAiDefaults(string BaseUrl, string Model);
 
-public sealed record CoreAiPrepared(string Question, string Endpoint, string BodyJson);
+public sealed record CoreAiPrepared(string Question, string Endpoint, string BodyJson, bool GoEndpoint);
 
 /// <summary>
 /// Portable BYOK AI shaping exposed by the shared Rust core. No network I/O
@@ -47,6 +47,7 @@ public static class KeyrivenAi
         public string? Question { get; set; }
         public string? Endpoint { get; set; }
         public string? BodyJson { get; set; }
+        public bool GoEndpoint { get; set; }
         public string? Error { get; set; }
     }
 
@@ -54,6 +55,13 @@ public static class KeyrivenAi
     {
         public bool Ok { get; set; }
         public string? Answer { get; set; }
+        public string? Error { get; set; }
+    }
+
+    private sealed class ErrorMessageEnvelope
+    {
+        public bool Ok { get; set; }
+        public string? Message { get; set; }
         public string? Error { get; set; }
     }
 
@@ -113,7 +121,7 @@ public static class KeyrivenAi
         {
             throw new AiException("AI request could not be prepared");
         }
-        return new CoreAiPrepared(envelope.Question, envelope.Endpoint, envelope.BodyJson);
+        return new CoreAiPrepared(envelope.Question, envelope.Endpoint, envelope.BodyJson, envelope.GoEndpoint);
     }
 
     public static string ParseResponse(string body)
@@ -133,6 +141,41 @@ public static class KeyrivenAi
             throw new AiException(envelope?.Error ?? "Unexpected AI response");
         }
         return envelope.Answer;
+    }
+
+    /// <summary>
+    /// Safe, bounded HTTP failure description from the shared core. Only short
+    /// provider error type/code tokens may be appended; raw body, key, question
+    /// and provider message text are never echoed.
+    /// </summary>
+    public static string HttpErrorMessage(int status, string body)
+    {
+        var fallback = $"AI provider returned HTTP {status} — check base URL, model and key";
+        try
+        {
+            var normalizedStatus = status < 0 ? 0u : (uint)status;
+            var text = TakeOwned(
+                CoreInterop.keyriven_core_ai_http_error(normalizedStatus, body ?? string.Empty),
+                fallback);
+            ErrorMessageEnvelope? envelope;
+            try
+            {
+                envelope = JsonSerializer.Deserialize<ErrorMessageEnvelope>(text, JsonOptions);
+            }
+            catch (JsonException)
+            {
+                envelope = null;
+            }
+            if (envelope is null || !envelope.Ok || string.IsNullOrEmpty(envelope.Message))
+            {
+                return fallback;
+            }
+            return envelope.Message;
+        }
+        catch (Exception)
+        {
+            return fallback;
+        }
     }
 }
 
@@ -630,10 +673,18 @@ public sealed class AiRequestTracker
 public sealed class AiClient : IDisposable
 {
     public const int MaxResponseBytes = 256 * 1024;
+    public const int MaxErrorBodyBytes = 8 * 1024;
+    /// Documented client identification sent only to the official OpenCode Go
+    /// Chat Completions endpoint (mirrors shared Rust `USER_AGENT`).
+    public const string UserAgent = "Keyriven/0.1.0";
+    public const string GoSessionHeader = "x-opencode-session";
     public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(30);
 
     private readonly HttpClient _httpClient;
     private readonly TimeSpan _timeout;
+    /// One opaque random ID per app session/conversation boundary; reused for
+    /// Go requests from this client and never persisted or logged.
+    private readonly string _goSessionId;
 
     public AiClient(HttpMessageHandler? handler = null, TimeSpan? timeout = null)
     {
@@ -643,6 +694,7 @@ public sealed class AiClient : IDisposable
             Timeout = Timeout.InfiniteTimeSpan,
         };
         _timeout = timeout ?? DefaultTimeout;
+        _goSessionId = Guid.NewGuid().ToString("N");
     }
 
     public static HttpClientHandler CreateDefaultHandler() => new()
@@ -651,6 +703,45 @@ public sealed class AiClient : IDisposable
         UseCookies = false,
         AutomaticDecompression = DecompressionMethods.None,
     };
+
+    private static async Task<string> ReadBoundedErrorBodyAsync(
+        HttpResponseMessage response,
+        CancellationToken cancellationToken)
+    {
+        if (response.Content is null)
+        {
+            return string.Empty;
+        }
+        try
+        {
+            using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            using var memory = new MemoryStream();
+            var buffer = new byte[4096];
+            while (true)
+            {
+                var read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken)
+                    .ConfigureAwait(false);
+                if (read <= 0)
+                {
+                    break;
+                }
+                if (memory.Length + read > MaxErrorBodyBytes)
+                {
+                    return string.Empty;
+                }
+                memory.Write(buffer, 0, read);
+            }
+            return Encoding.UTF8.GetString(memory.ToArray());
+        }
+        catch (IOException)
+        {
+            return string.Empty;
+        }
+        catch (HttpRequestException)
+        {
+            return string.Empty;
+        }
+    }
 
     public async Task<string> AskAsync(string query, AiConfig config, CancellationToken cancellationToken = default)
     {
@@ -669,6 +760,11 @@ public sealed class AiClient : IDisposable
         using var request = new HttpRequestMessage(HttpMethod.Post, endpoint);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", config.ApiKey);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        if (prepared.GoEndpoint)
+        {
+            request.Headers.UserAgent.ParseAdd(UserAgent);
+            request.Headers.TryAddWithoutValidation(GoSessionHeader, _goSessionId);
+        }
         request.Content = new StringContent(prepared.BodyJson, Encoding.UTF8, "application/json");
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(_timeout);
@@ -699,7 +795,21 @@ public sealed class AiClient : IDisposable
             var status = (int)response.StatusCode;
             if (status < 200 || status > 299)
             {
-                throw new AiException($"AI provider returned HTTP {status} — check base URL, model and key");
+                string errorBody;
+                try
+                {
+                    errorBody = await ReadBoundedErrorBodyAsync(response, timeoutCts.Token)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw new AiException("AI request failed: timed out after 30s");
+                }
+                throw new AiException(KeyrivenAi.HttpErrorMessage(status, errorBody));
             }
             try
             {

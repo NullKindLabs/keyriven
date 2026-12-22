@@ -90,6 +90,11 @@ internal static class CoreInterop
     internal static extern IntPtr keyriven_core_ai_parse_response(
         [MarshalAs(UnmanagedType.LPUTF8Str)] string responseBody);
 
+    [DllImport(LibraryName, EntryPoint = "keyriven_core_ai_http_error", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr keyriven_core_ai_http_error(
+        uint status,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string responseBody);
+
     [DllImport(LibraryName, EntryPoint = "keyriven_core_string_free", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     internal static extern void keyriven_core_string_free(IntPtr value);
 }

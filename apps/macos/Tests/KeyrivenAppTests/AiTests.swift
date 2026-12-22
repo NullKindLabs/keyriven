@@ -79,6 +79,8 @@ final class MockAiURLProtocol: URLProtocol {
         let url: String
         let method: String
         let authorization: String?
+        let userAgent: String?
+        let opencodeSession: String?
         let body: String
     }
 
@@ -143,6 +145,8 @@ final class MockAiURLProtocol: URLProtocol {
             url: request.url?.absoluteString ?? "",
             method: request.httpMethod ?? "",
             authorization: request.value(forHTTPHeaderField: "Authorization"),
+            userAgent: request.value(forHTTPHeaderField: "User-Agent"),
+            opencodeSession: request.value(forHTTPHeaderField: "x-opencode-session"),
             body: String(decoding: Self.readBody(request), as: UTF8.self)
         )
         Self.lock.lock()
@@ -334,8 +338,138 @@ final class AiTests: XCTestCase {
         XCTAssertEqual(captured.method, "POST")
         XCTAssertEqual(captured.url, "https://api.example.test/v1/chat/completions")
         XCTAssertEqual(captured.authorization, "Bearer test-key-do-not-leak")
+        XCTAssertNotEqual(captured.userAgent, "Keyriven/0.1.0")
+        XCTAssertNil(captured.opencodeSession)
         XCTAssertTrue(captured.body.contains("mock-model"))
         XCTAssertTrue(captured.body.contains("what is 2+2?"))
+    }
+
+    func testAiClientSendsGoHeadersOnlyToOfficialEndpointWithStableOpaqueSession() {
+        let goAnswer = Data(
+            #"{"choices":[{"message":{"role":"assistant","content":"Go answer"}}]}"#.utf8
+        )
+        MockAiURLProtocol.reset { _ in
+            .response(status: 200, headers: ["Content-Type": "application/json"], body: goAnswer)
+        }
+        let client = AiClient(configuration: mockConfiguration())
+        let goConfig = AiConfig(
+            baseURL: "https://opencode.ai/inference/go/openai/v1/",
+            model: "deepseek-v4.1-flash",
+            apiKey: "test-key-do-not-leak",
+            keySource: .secureStore
+        )
+        let first = expectation(description: "first Go request")
+        client.ask(query: "? first", config: goConfig) { result in
+            if case .failure(let failure) = result { XCTFail(failure.message) }
+            first.fulfill()
+        }
+        wait(for: [first], timeout: 3.0)
+        let second = expectation(description: "second Go request")
+        client.ask(query: "? second", config: goConfig) { result in
+            if case .failure(let failure) = result { XCTFail(failure.message) }
+            second.fulfill()
+        }
+        wait(for: [second], timeout: 3.0)
+
+        let requests = MockAiURLProtocol.requests()
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(
+            requests[0].url,
+            "https://opencode.ai/inference/go/openai/v1/chat/completions"
+        )
+        XCTAssertEqual(requests[0].userAgent, "Keyriven/0.1.0")
+        let session = requests[0].opencodeSession
+        XCTAssertNotNil(session)
+        XCTAssertEqual(session?.count, 32)
+        XCTAssertTrue(session?.allSatisfy(\.isHexDigit) ?? false)
+        XCTAssertEqual(requests[1].opencodeSession, session, "session must be stable")
+
+        let nonGoAnswer = Data(
+            #"{"choices":[{"message":{"role":"assistant","content":"Other answer"}}]}"#.utf8
+        )
+        MockAiURLProtocol.reset { _ in
+            .response(status: 200, headers: ["Content-Type": "application/json"], body: nonGoAnswer)
+        }
+        let nonGoConfig = AiConfig(
+            baseURL: "https://api.example.test/v1",
+            model: "mock-model",
+            apiKey: "test-key-do-not-leak",
+            keySource: .secureStore
+        )
+        let third = expectation(description: "other provider")
+        client.ask(query: "? hello", config: nonGoConfig) { result in
+            if case .failure(let failure) = result { XCTFail(failure.message) }
+            third.fulfill()
+        }
+        wait(for: [third], timeout: 3.0)
+        let other = MockAiURLProtocol.requests().first
+        XCTAssertNotNil(other)
+        XCTAssertNotEqual(other?.userAgent, "Keyriven/0.1.0")
+        XCTAssertNil(other?.opencodeSession)
+    }
+
+    func testAiClientHttpFailureDiagnosticsAreSafeBoundedAndDoNotEchoBody() {
+        let body = #"{"type":"error","error":{"type":"invalid_request_error","code":"missing_required_parameter","message":"secret question test-key-do-not-leak arbitrary response text"}}"#
+        MockAiURLProtocol.reset { _ in
+            .response(status: 400, headers: ["Content-Type": "application/json"], body: Data(body.utf8))
+        }
+        let client = AiClient(configuration: mockConfiguration())
+        let config = AiConfig(
+            baseURL: "https://opencode.ai/inference/go/openai/v1",
+            model: "glm-5.3-flash",
+            apiKey: "test-key-do-not-leak",
+            keySource: .secureStore
+        )
+        var outcome: Result<String, KeyrivenAiFailure>?
+        let finished = expectation(description: "HTTP 400 diagnostic")
+        client.ask(query: "? secret question", config: config) { result in
+            outcome = result
+            finished.fulfill()
+        }
+        wait(for: [finished], timeout: 3.0)
+        guard case .failure(let failure) = outcome else {
+            XCTFail("expected failure")
+            return
+        }
+        XCTAssertTrue(failure.message.contains("HTTP 400"))
+        XCTAssertTrue(failure.message.contains("type: invalid_request_error"))
+        XCTAssertTrue(failure.message.contains("code: missing_required_parameter"))
+        XCTAssertLessThan(failure.message.count, 256)
+        XCTAssertFalse(failure.message.contains("test-key-do-not-leak"))
+        XCTAssertFalse(failure.message.contains("secret question"))
+        XCTAssertFalse(failure.message.contains("arbitrary response text"))
+
+        let stringError = Data(#"{"error":"bad key secret question"}"#.utf8)
+        MockAiURLProtocol.reset { _ in
+            .response(status: 401, headers: [:], body: stringError)
+        }
+        let second = expectation(description: "string error")
+        client.ask(query: "? secret question", config: config) { result in
+            if case .failure(let failure) = result {
+                XCTAssertTrue(failure.message.contains("HTTP 401"))
+                XCTAssertFalse(failure.message.contains("bad key"))
+                XCTAssertFalse(failure.message.contains("secret question"))
+            } else {
+                XCTFail("expected failure")
+            }
+            second.fulfill()
+        }
+        wait(for: [second], timeout: 3.0)
+
+        let huge = Data(repeating: 0x78, count: AiHTTPRequest.maxErrorBodyBytes + 1)
+        MockAiURLProtocol.reset { _ in .response(status: 400, headers: [:], body: huge) }
+        let third = expectation(description: "oversized error body")
+        client.ask(query: "? secret question", config: config) { result in
+            if case .failure(let failure) = result {
+                XCTAssertTrue(failure.message.contains("HTTP 400"))
+                XCTAssertLessThan(failure.message.count, 256)
+                XCTAssertFalse(failure.message.contains("xxxx"))
+            } else {
+                XCTFail("expected failure")
+            }
+            third.fulfill()
+        }
+        wait(for: [third], timeout: 3.0)
     }
 
     func testAiClientErrorsNeverLeakKeyOrQuestion() {

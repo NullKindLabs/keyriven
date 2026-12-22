@@ -241,13 +241,25 @@ autostart_enabled=true     # XDG login autostart entry enabled
   "Ask AI" row). Nothing is sent while typing, and `?` queries are never
   forwarded to the engine.
 - Provider: any OpenAI-compatible `POST {base}/chat/completions`
-  (`choices[0].message.content` is displayed as selectable plain text).
+  (`choices[0].message.content` is displayed as selectable plain text),
+  including [OpenCode Go](opencode-go.md) at
+  `https://opencode.ai/inference/go/openai/v1` with its documented Chat
+  Completions models. Requests to that official Go endpoint send
+  `User-Agent: Keyriven/0.1.0` and a stable per-session opaque
+  `x-opencode-session`; no other provider receives those headers, and
+  Keyriven does not impersonate another client. Responses-only models remain
+  unsupported unless a Responses protocol path is explicitly implemented and
+  tested; see [OpenCode Go](opencode-go.md).
 - Key comes from the environment: `KEYRIVEN_AI_API_KEY`, falling back to
   `OPENAI_API_KEY`. It is never stored on disk, never logged, and error
-  messages contain neither the key nor your question. Missing key shows
-  a readable hint row.
+  messages contain neither the key, your question, nor raw provider response
+  text. Missing key shows a readable hint row.
 - Overrides: `KEYRIVEN_AI_BASE_URL`, `KEYRIVEN_AI_MODEL` (win over settings).
-- Answers are bounded (256 KiB, 30 s timeout). Keyriven keeps **no query
+- Answers are bounded (256 KiB, 30 s timeout); redirects are refused.
+  Provider failures show the HTTP status and, when present in a bounded JSON
+  error object, only short machine-style `error.type`/`error.code` tokens
+  (8 KiB inspection cap; free-form provider messages are never echoed).
+  Keyriven keeps **no query
   history at all**, so nothing sensitive is recorded.
 - Stale-result protection: each submission carries a monotonically
   increasing generation. Editing the query or hiding the launcher
@@ -300,7 +312,9 @@ fixtures (valid, error, malformed, unknown actions, bounds), a Python
 mock engine end-to-end (calculator copy, confirm→run token, `@` display,
 plain `/`-stripped file search, readable errors, missing-engine recovery),
 and a local mock OpenAI-compatible HTTP provider (request shape, Bearer
-key, 401 handling without leaking the key, missing-key offline path).
+key, 401 handling without leaking the key, redirect refusal, bounded safe
+failure diagnostics, missing-key offline path, and scoped Go-header helper
+checks).
 
 ## Limitations (first release)
 

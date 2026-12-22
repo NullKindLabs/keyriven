@@ -251,6 +251,13 @@ account or subscription:
   `https://api.openai.com/v1` and `gpt-4o-mini`; any compatible HTTPS endpoint
   (or local HTTP server) can be configured. No account is mandatory; BYOK is
   entirely optional and local search/calculator/files continue offline.
+  [OpenCode Go](opencode-go.md) is supported at
+  `https://opencode.ai/inference/go/openai/v1` for its documented Chat
+  Completions models. Only requests to that official endpoint send
+  `User-Agent: Keyriven/0.1.0` and a stable per-session opaque
+  `x-opencode-session`; Keyriven does not impersonate another client, and
+  Responses-only models remain unsupported unless that protocol is explicitly
+  implemented and tested.
 - **Key configuration**: API key comes from `KEYRIVEN_AI_API_KEY`, falling back
   to `OPENAI_API_KEY`, then the OS secure store. `KEYRIVEN_AI_BASE_URL` and
   `KEYRIVEN_AI_MODEL` override settings. Keys are never written to settings,
@@ -286,8 +293,11 @@ account or subscription:
   accessible label includes the snippet). Failures become readable
   non-actionable rows (missing key, invalid URL/question, HTTP status, timeout,
   unreachable provider, malformed/oversized response) that never contain the
-  key, the question text or the provider body. Missing key/invalid config fail
-  before any network request.
+  key, the question text, free-form provider messages or raw response body.
+  HTTP failures may append only a short machine-style provider `error.type` /
+  `error.code` token from a bounded JSON error object (8 KiB maximum inspected)
+  for safe diagnostics; malformed responses use fixed categories. Missing
+  key/invalid config fail before any network request.
 
 ### Frecency and privacy
 
@@ -524,8 +534,9 @@ Both artifacts are unsigned local builds (see limitations). CI runs the native
 builds, packaged smoke checks, and hosted macOS AppKit/SwiftPM regression tests
 that exercise the real palette window/field editor, async search/AI
 cancellation and stale-result protection, mocked OpenAI-compatible HTTP
-requests (no live keys/network), `NSMetadataQuery` lifecycle, hotkey planning
-and single-instance locking.
+requests (no live keys/network), scoped OpenCode Go header/session regression
+checks, bounded safe failure diagnostics, `NSMetadataQuery` lifecycle, hotkey
+planning and single-instance locking.
 Hosted runners still cannot validate the user's live Spotlight index/TCC
 prompts, physical global-hotkey delivery, real app launch/clipboard, multi-
 display or VoiceOver behaviour; those remain hardware runbook checks.

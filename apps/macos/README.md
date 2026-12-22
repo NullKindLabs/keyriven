@@ -104,7 +104,12 @@ press Enter or click it. Configure an OpenAI-compatible endpoint/model and key
 in Settings (`⌘,`, app menu, or status menu) — the key is stored in macOS
 Keychain (never displayed back) and endpoint/model in UserDefaults — or use
 `KEYRIVEN_AI_API_KEY`/`OPENAI_API_KEY` and optional
-`KEYRIVEN_AI_BASE_URL`/`KEYRIVEN_AI_MODEL` environment overrides. Requests are
+`KEYRIVEN_AI_BASE_URL`/`KEYRIVEN_AI_MODEL` environment overrides. OpenCode Go
+Chat Completions models are supported at
+`https://opencode.ai/inference/go/openai/v1` with documented `Keyriven` User-Agent
+and per-session `x-opencode-session` headers sent only to that official
+endpoint; see [OpenCode Go](../../docs/opencode-go.md) for supported models,
+Responses-only limitations and safe failure diagnostics. Requests are
 async, cancellable, bounded (30 s / 256 KiB), refuse redirects so the Bearer
 key is only sent to the configured endpoint, and late results/errors are
 dropped after query changes or hiding. Keyriven keeps no query/answer history

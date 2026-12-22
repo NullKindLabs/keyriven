@@ -13,9 +13,19 @@ pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_MODEL: &str = "gpt-4o-mini";
 /// Maximum accepted response body / answer size (256 KiB).
 pub const MAX_AI_BYTES: usize = 256 * 1024;
+/// Maximum provider error body inspected for bounded failure diagnostics.
+pub const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 /// Maximum question length after `?`.
 pub const MAX_QUESTION_BYTES: usize = 64 * 1024;
 pub const AI_TIMEOUT_SECS: u64 = 30;
+/// Documented client identification sent only to the official OpenCode Go
+/// Chat Completions endpoint. Never reused for other providers.
+pub const USER_AGENT: &str = concat!("Keyriven/", env!("CARGO_PKG_VERSION"));
+/// Header required by OpenCode Go for stable conversation routing/caching.
+pub const GO_SESSION_HEADER: &str = "x-opencode-session";
+/// Official OpenCode Go Chat Completions base URL path.
+pub const OFFICIAL_GO_CHAT_BASE_PATH: &str = "/inference/go/openai/v1";
+const MAX_DIAGNOSTIC_TOKEN_BYTES: usize = 64;
 
 /// Extract the question text after `?`. Bare `?` (or whitespace) is invalid.
 pub fn extract_question(query: &str) -> Option<&str> {
@@ -73,6 +83,47 @@ pub fn normalize_base_url(base_url: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+/// Whether `base_url` is the official OpenCode Go Chat Completions base URL
+/// (`https://opencode.ai/inference/go/openai/v1`). Only HTTPS, the exact host
+/// (optionally with port 443), no credentials/query/fragment, and that exact
+/// path (with optional trailing slash) match.
+pub fn is_official_go_base_url(base_url: &str) -> bool {
+    let Ok(normalized) = normalize_base_url(base_url) else {
+        return false;
+    };
+    let Some((scheme, rest)) = normalized.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') || authority.starts_with('[') {
+        return false;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => {
+            if host.contains(':') || port.is_empty() {
+                return false;
+            }
+            (host, Some(port))
+        }
+        None => (authority, None),
+    };
+    if !host.eq_ignore_ascii_case("opencode.ai") {
+        return false;
+    }
+    if !matches!(port, None | Some("443")) {
+        return false;
+    }
+    let tail = &rest[authority_end..];
+    if tail.contains('?') || tail.contains('#') {
+        return false;
+    }
+    tail.trim_end_matches('/') == OFFICIAL_GO_CHAT_BASE_PATH
+}
+
 /// `POST {base}/chat/completions` endpoint for a validated base URL.
 pub fn chat_url(base_url: &str) -> Result<String, String> {
     let normalized = normalize_base_url(base_url)?;
@@ -80,6 +131,51 @@ pub fn chat_url(base_url: &str) -> Result<String, String> {
         "{}/chat/completions",
         normalized.trim_end_matches('/')
     ))
+}
+
+fn safe_error_token(value: &Value) -> Option<&str> {
+    let token = value.as_str()?;
+    if token.is_empty() || token.len() > MAX_DIAGNOSTIC_TOKEN_BYTES {
+        return None;
+    }
+    if token
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+    {
+        Some(token)
+    } else {
+        None
+    }
+}
+
+/// Safe, bounded failure message for a non-2xx provider response. Only short
+/// machine-style `error.type` / `error.code` tokens from a bounded JSON error
+/// object are included; the raw response body, provider message, API key and
+/// question are never echoed.
+pub fn http_error_message(status: u16, body: &str) -> String {
+    let base = format!("AI provider returned HTTP {status} — check base URL, model and key");
+    if body.is_empty() || body.len() > MAX_ERROR_BODY_BYTES {
+        return base;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return base;
+    };
+    let Some(error) = value.get("error").and_then(Value::as_object) else {
+        return base;
+    };
+    let kind = error.get("type").and_then(safe_error_token);
+    let code = error.get("code").and_then(safe_error_token);
+    let mut parts = Vec::new();
+    if let Some(kind) = kind {
+        parts.push(format!("type: {kind}"));
+    }
+    if let Some(code) = code {
+        parts.push(format!("code: {code}"));
+    }
+    if parts.is_empty() {
+        return base;
+    }
+    format!("{base} (provider error {})", parts.join(", "))
 }
 
 /// Normalize a model name. Kept bounded and free of control characters.
@@ -112,6 +208,10 @@ pub struct PreparedAi {
     pub question: String,
     pub endpoint: String,
     pub body_json: String,
+    /// True only when the request targets the official OpenCode Go Chat
+    /// Completions endpoint; native clients add Go identification headers only
+    /// in that case.
+    pub go_endpoint: bool,
 }
 
 /// C ABI JSON request for `keyriven_core_ai_prepare`. The API key is never
@@ -191,45 +291,33 @@ pub fn prepare(query: &str, base_url: &str, model: &str) -> Result<PreparedAi, A
         question: question.to_string(),
         endpoint,
         body_json,
+        go_endpoint: is_official_go_base_url(base_url),
     })
 }
 
-#[derive(Debug, Deserialize)]
-struct ChatResponse {
-    choices: Vec<ChatChoice>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatChoice {
-    message: ChatMessage,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatMessage {
-    content: String,
-}
-
-/// Parse an OpenAI-compatible chat-completion response body. Errors never
-/// include the body, the question or any secret.
+/// Parse an OpenAI-compatible chat-completion response body. Errors are fixed,
+/// bounded categories and never include the body, the question or any secret.
 pub fn parse_answer(body: &str) -> Result<String, AiError> {
     if body.len() > MAX_AI_BYTES {
         return Err(AiError::BadResponse("response is too large".to_string()));
     }
-    let parsed: ChatResponse = serde_json::from_str(body)
-        .map_err(|e| AiError::BadResponse(format!("not a chat completion ({e})")))?;
-    let content = parsed
-        .choices
-        .into_iter()
-        .next()
-        .ok_or_else(|| AiError::BadResponse("no choices in response".to_string()))?
-        .message
-        .content
-        .trim()
-        .to_string();
+    let parsed: Value = serde_json::from_str(body)
+        .map_err(|_| AiError::BadResponse("not a chat completion".to_string()))?;
+    let choices = parsed
+        .get("choices")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AiError::BadResponse("no choices in response".to_string()))?;
+    let content = choices
+        .first()
+        .and_then(|choice| choice.get("message"))
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| AiError::BadResponse("missing assistant message content".to_string()))?
+        .trim();
     if content.is_empty() {
         return Err(AiError::BadResponse("empty answer".to_string()));
     }
-    Ok(content)
+    Ok(content.to_string())
 }
 
 #[cfg(test)]
@@ -261,6 +349,76 @@ mod tests {
         assert!(chat_url("https://").is_err());
         assert!(chat_url("https://example.com/v1?x=1").is_err());
         assert!(chat_url("https://example.com/v1#frag").is_err());
+    }
+
+    #[test]
+    fn scopes_official_go_endpoint_exactly() {
+        assert!(is_official_go_base_url(
+            "https://opencode.ai/inference/go/openai/v1"
+        ));
+        assert!(is_official_go_base_url(
+            "https://opencode.ai/inference/go/openai/v1/"
+        ));
+        assert!(is_official_go_base_url(
+            "https://OPENCODE.AI:443/inference/go/openai/v1"
+        ));
+
+        for other in [
+            "http://opencode.ai/inference/go/openai/v1",
+            "https://opencode.ai.evil.example/inference/go/openai/v1",
+            "https://evil.example/opencode.ai/inference/go/openai/v1",
+            "https://user@opencode.ai/inference/go/openai/v1",
+            "https://opencode.ai:8443/inference/go/openai/v1",
+            "https://opencode.ai/inference/go/openai/v2",
+            "https://opencode.ai/inference/go/openai/v1/chat/completions",
+            "https://opencode.ai/inference/pay-as-you-go/openai/v1",
+            "https://api.openai.com/v1",
+            "not a url",
+        ] {
+            assert!(!is_official_go_base_url(other), "unexpected match: {other}");
+        }
+
+        let prepared = prepare(
+            "? hi",
+            "https://opencode.ai/inference/go/openai/v1",
+            "deepseek-v4.1-flash",
+        )
+        .unwrap();
+        assert!(prepared.go_endpoint);
+        assert!(
+            !prepare("? hi", "https://api.example.com/v1", "m")
+                .unwrap()
+                .go_endpoint
+        );
+    }
+
+    #[test]
+    fn http_failure_diagnostics_are_bounded_and_never_echo_body_text() {
+        let body = r#"{"type":"error","error":{"type":"invalid_request_error","code":"missing_required_parameter","message":"secret question test-key-do-not-leak arbitrary response text"}}"#;
+        let message = http_error_message(400, body);
+        assert!(message.contains("HTTP 400"));
+        assert!(message.contains("type: invalid_request_error"));
+        assert!(message.contains("code: missing_required_parameter"));
+        assert!(message.len() < 256);
+        assert!(!message.contains("secret question"));
+        assert!(!message.contains("test-key-do-not-leak"));
+        assert!(!message.contains("arbitrary response text"));
+
+        let string_error = http_error_message(401, r#"{"error":"bad key secret question"}"#);
+        assert_eq!(
+            string_error,
+            "AI provider returned HTTP 401 — check base URL, model and key"
+        );
+        let unsafe_token = http_error_message(
+            400,
+            r#"{"error":{"type":"bad token with spaces","code":"x"}}"#,
+        );
+        assert!(!unsafe_token.contains("bad token"));
+        assert!(unsafe_token.contains("code: x"));
+        assert_eq!(
+            http_error_message(400, &"x".repeat(MAX_ERROR_BODY_BYTES + 1)),
+            "AI provider returned HTTP 400 — check base URL, model and key"
+        );
     }
 
     #[test]
@@ -314,6 +472,15 @@ mod tests {
         assert!(matches!(
             parse_answer("not json secret-question"),
             Err(AiError::BadResponse(msg)) if !msg.contains("secret-question")
+        ));
+        assert!(matches!(
+            parse_answer(r#"{"choices":"secret-question test-key"}"#),
+            Err(AiError::BadResponse(msg))
+                if !msg.contains("secret-question") && !msg.contains("test-key")
+        ));
+        assert!(matches!(
+            parse_answer(r#"{"choices":[{"message":{"content":123}}]}"#),
+            Err(AiError::BadResponse(_))
         ));
         assert!(matches!(
             parse_answer(r#"{"choices":[]}"#),
