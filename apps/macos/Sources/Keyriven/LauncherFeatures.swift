@@ -100,6 +100,12 @@ enum LauncherTextConfig {
 
 // MARK: - Clipboard monitoring (opt-in, local, text only)
 
+struct ClipboardCaptureError: Error, LocalizedError, Equatable {
+    let message: String
+
+    var errorDescription: String? { message }
+}
+
 protocol PasteboardReading: AnyObject {
     var changeCount: Int { get }
     var types: [NSPasteboard.PasteboardType]? { get }
@@ -143,15 +149,15 @@ final class ClipboardMonitor {
 
     /// Explicit capture while the app is focused (also the permission-safe
     /// fallback when background capture is paused or unavailable).
-    static func currentText(from pasteboard: PasteboardReading = NSPasteboard.general) -> Result<String, String> {
+    static func currentText(from pasteboard: PasteboardReading = NSPasteboard.general) -> Result<String, ClipboardCaptureError> {
         let types = pasteboard.types ?? []
         if isSensitive(types: types) {
-            return .failure("Clipboard content is marked sensitive; not captured")
+            return .failure(ClipboardCaptureError(message: "Clipboard content is marked sensitive; not captured"))
         }
         guard let text = pasteboard.string(forType: .string),
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else {
-            return .failure("Clipboard has no plain text")
+            return .failure(ClipboardCaptureError(message: "Clipboard has no plain text"))
         }
         return .success(text)
     }
@@ -763,8 +769,8 @@ final class ClipboardHistoryWindowController: NSWindowController,
 
     @objc func captureCurrent(_ sender: Any?) {
         switch ClipboardMonitor.currentText() {
-        case .failure(let message):
-            setStatus(message, error: true)
+        case .failure(let error):
+            setStatus(error.message, error: true)
         case .success(let text):
             let outcome = core.clipboardRecord(text: text, source: "manual", sensitive: false)
             setStatus(outcome.message, error: !outcome.recorded)
