@@ -37,11 +37,12 @@ jobs:
 
   macos:
     name: macOS build, DMG and smoke (unsigned)
-    # macos-14 was retired by GitHub on 2026-11-02. macos-15 is the supported
-    # arm64 image carrying the Xcode/Swift toolchain and standard /usr/bin
-    # tools used below. The build cross-compiles arm64 + x86_64, so the same
-    # workflow also works on macos-15-intel if an Intel host is ever required.
-    runs-on: macos-15
+    # macos-26 is GitHub's current standard arm64 image (same M1 class with
+    # native arm64 tests and packaged smoke); the scripts use only standard
+    # /usr/bin tools and no pinned Xcode paths, and still cross-compile the
+    # universal arm64 + x86_64 bundle. macos-15 arm64 jobs were repeatedly
+    # cancelled before execution under ARM runner capacity constraints.
+    runs-on: macos-26
     timeout-minutes: 40
     steps:
       - name: Check out repository
