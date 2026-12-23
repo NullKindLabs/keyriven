@@ -193,6 +193,7 @@ public sealed class KeyrivenCoreBridge : IDisposable
             kind = result.Kind,
             action = result.Action,
             favorite,
+            pinned = result.Pinned == true,
         }, JsonOptions);
         var text = TakeOwned(CoreInterop.keyriven_core_context_actions(payload), "Context actions are unavailable.");
         var envelope = JsonSerializer.Deserialize<ContextActionsEnvelope>(text, JsonOptions);
@@ -327,7 +328,7 @@ public sealed class KeyrivenCoreBridge : IDisposable
 
     public bool RecordUse(string kind, string value, ulong? now = null)
     {
-        if (kind is not ("app" or "file") || string.IsNullOrEmpty(value))
+        if (kind is not ("app" or "file" or "command") || string.IsNullOrEmpty(value))
         {
             return false;
         }
@@ -345,7 +346,9 @@ public sealed class KeyrivenCoreBridge : IDisposable
     public bool RecordUse(CoreResult result, ulong? now = null)
     {
         ArgumentNullException.ThrowIfNull(result);
-        return RecordUse(result.Kind, result.Value, now);
+        return result.Kind == "command"
+            ? RecordUse("command", result.Id, now)
+            : RecordUse(result.Kind, result.Value, now);
     }
 
     public void Dispose()

@@ -1,15 +1,13 @@
-//! Settings, quicklinks and per-app usage counts.
+//! Settings, quicklinks, snippets and clipboard preferences.
 //!
 //! Deliberately dependency-light: a small `key=value` file under
-//! `$XDG_CONFIG_HOME/keyriven/settings.conf` and a JSON usage map under
-//! `$XDG_STATE_HOME/keyriven/usage.json`. Only non-sensitive data is ever
-//! persisted — never queries, AI questions or API keys. The API key comes
-//! from the environment (`KEYRIVEN_AI_API_KEY`, then `OPENAI_API_KEY`) and is
-//! never written to disk.
+//! `$XDG_CONFIG_HOME/keyriven/settings.conf`. Usage state lives in
+//! `usage.rs` under `$XDG_STATE_HOME/keyriven/usage.json`. Only non-sensitive
+//! data is ever persisted — never queries, clipboard text, AI questions or
+//! API keys. The API key comes from the environment (`KEYRIVEN_AI_API_KEY`,
+//! then `OPENAI_API_KEY`) and is never written to disk.
 
 use crate::snippets::{parse_snippet_line, snippet_to_line, Snippet, MAX_SNIPPETS};
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +86,9 @@ pub const MAX_QUICKLINKS: usize = 200;
 pub const MAX_FAVORITES: usize = 200;
 pub const MAX_ALIAS_BYTES: usize = 32;
 pub const MAX_CLIPBOARD_EXCLUSIONS: usize = 32;
+pub const DEFAULT_CLIPBOARD_RETENTION_DAYS: u32 = 7;
+pub const MIN_CLIPBOARD_RETENTION_DAYS: u32 = 1;
+pub const MAX_CLIPBOARD_RETENTION_DAYS: u32 = 365;
 
 pub fn valid_quicklink_alias(alias: &str) -> bool {
     let alias = alias.trim();
@@ -133,6 +134,8 @@ pub struct Settings {
     pub clipboard_history_enabled: bool,
     pub clipboard_history_paused: bool,
     pub clipboard_exclusions: Vec<String>,
+    /// Retention window for unpinned clipboard entries (days, 1..=365).
+    pub clipboard_retention_days: u32,
     /// First-launch desktop setup (shortcut + login autostart) has been
     /// attempted. Persisted even when setup was denied/unsupported so we
     /// never prompt or retry automatically on every launch.
@@ -174,6 +177,7 @@ impl Default for Settings {
             clipboard_history_enabled: false,
             clipboard_history_paused: false,
             clipboard_exclusions: Vec::new(),
+            clipboard_retention_days: DEFAULT_CLIPBOARD_RETENTION_DAYS,
             first_launch_complete: false,
             welcome_done: false,
             shortcut_enabled: true,
@@ -306,6 +310,18 @@ impl Settings {
                         lineno + 1
                     )),
                 },
+                "clipboard_retention_days" => match value.parse::<u32>() {
+                    Ok(days)
+                        if (MIN_CLIPBOARD_RETENTION_DAYS..=MAX_CLIPBOARD_RETENTION_DAYS)
+                            .contains(&days) =>
+                    {
+                        s.clipboard_retention_days = days;
+                    }
+                    _ => warnings.push(format!(
+                        "line {}: bad clipboard_retention_days '{value}' (expected {MIN_CLIPBOARD_RETENTION_DAYS}-{MAX_CLIPBOARD_RETENTION_DAYS})",
+                        lineno + 1
+                    )),
+                },
                 "clipboard_exclude" => {
                     let item = value.trim();
                     if item.is_empty() || item.len() > 256 || item.chars().any(|c| c.is_control()) {
@@ -421,6 +437,10 @@ impl Settings {
         for exclusion in &self.clipboard_exclusions {
             out.push_str(&format!("clipboard_exclude={}\n", exclusion));
         }
+        out.push_str(&format!(
+            "clipboard_retention_days={}\n",
+            self.clipboard_retention_days
+        ));
         out.push_str(&format!(
             "welcome_done={}\n",
             if self.welcome_done { "true" } else { "false" }
@@ -575,50 +595,6 @@ pub fn usage_path() -> PathBuf {
     state_dir().join("usage.json")
 }
 
-/// Per-app launch counts (app ids only). Bounded size.
-pub type UsageMap = HashMap<String, u64>;
-pub const MAX_USAGE_ENTRIES: usize = 512;
-
-#[derive(Serialize, Deserialize, Default)]
-struct UsageFile {
-    counts: UsageMap,
-}
-
-pub fn load_usage() -> UsageMap {
-    match std::fs::read_to_string(usage_path()) {
-        Ok(text) => serde_json::from_str::<UsageFile>(&text)
-            .map(|f| f.counts)
-            .unwrap_or_default(),
-        Err(_) => UsageMap::new(),
-    }
-}
-
-pub fn save_usage(usage: &UsageMap) {
-    // Keep the file bounded: drop the least-used entries first.
-    let mut entries: Vec<(&String, &u64)> = usage.iter().collect();
-    if entries.len() > MAX_USAGE_ENTRIES {
-        entries.sort_by_key(|(_, c)| *c);
-        let drop_n = entries.len() - MAX_USAGE_ENTRIES;
-        let keep: UsageMap = entries[drop_n..]
-            .iter()
-            .map(|(k, v)| ((*k).clone(), **v))
-            .collect();
-        let _ = write_usage(&keep);
-    } else {
-        let _ = write_usage(usage);
-    }
-}
-
-fn write_usage(usage: &UsageMap) -> std::io::Result<()> {
-    let dir = state_dir();
-    std::fs::create_dir_all(&dir)?;
-    let text = serde_json::to_string(&UsageFile {
-        counts: usage.clone(),
-    })
-    .unwrap_or_else(|_| "{}".to_string());
-    std::fs::write(dir.join("usage.json"), text)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -652,6 +628,7 @@ mod tests {
             clipboard_history_enabled: true,
             clipboard_history_paused: true,
             clipboard_exclusions: vec!["password=".to_string()],
+            clipboard_retention_days: 30,
             first_launch_complete: true,
             welcome_done: true,
             shortcut_enabled: true,
@@ -674,6 +651,7 @@ mod tests {
         assert!(parsed.clipboard_history_enabled);
         assert!(parsed.clipboard_history_paused);
         assert_eq!(parsed.clipboard_exclusions, vec!["password=".to_string()]);
+        assert_eq!(parsed.clipboard_retention_days, 30);
         assert!(parsed.first_launch_complete);
         assert!(parsed.welcome_done);
         assert!(parsed.shortcut_enabled);
@@ -767,5 +745,25 @@ mod tests {
         let (legacy, warnings) = Settings::parse("quicklink=Docs | https://example.com\n");
         assert!(warnings.is_empty());
         assert_eq!(legacy.quicklinks[0].alias, "");
+    }
+    #[test]
+    fn clipboard_retention_defaults_backcompat_and_validation() {
+        let (legacy, warnings) = Settings::parse("clipboard_history_enabled=true\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            legacy.clipboard_retention_days,
+            DEFAULT_CLIPBOARD_RETENTION_DAYS
+        );
+        let (configured, warnings) =
+            Settings::parse("clipboard_retention_days=45\nclipboard_history_enabled=true\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(configured.clipboard_retention_days, 45);
+        let text = configured.to_text();
+        assert!(text.contains("clipboard_retention_days=45"));
+        for bad in ["0", "366", "abc", "-1"] {
+            let (s, warnings) = Settings::parse(&format!("clipboard_retention_days={bad}\n"));
+            assert_eq!(s.clipboard_retention_days, DEFAULT_CLIPBOARD_RETENTION_DAYS);
+            assert_eq!(warnings.len(), 1, "{bad}: {warnings:?}");
+        }
     }
 }

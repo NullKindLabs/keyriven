@@ -144,6 +144,7 @@ public partial class SettingsWindow : Window
             SnippetsBox.Text = LauncherTextConfig.FormatSnippets(prefs.Snippets);
             ClipboardEnabledBox.IsChecked = prefs.ClipboardEnabled;
             ClipboardPausedBox.IsChecked = prefs.ClipboardPaused;
+            ClipboardRetentionBox.Text = prefs.ClipboardRetentionDays.ToString();
             ClipboardExclusionsBox.Text = string.Join("\n", prefs.ClipboardExclusions);
             RefreshClipboardEntries();
         }
@@ -197,6 +198,13 @@ public partial class SettingsWindow : Window
             SetClipboardStatus("Clipboard history is unavailable.", error: true);
             return;
         }
+        if (!int.TryParse(ClipboardRetentionBox.Text.Trim(), out var retentionDays)
+            || retentionDays < 1
+            || retentionDays > 365)
+        {
+            SetClipboardStatus("Clipboard retention must be a whole number from 1 to 365 days.", error: true);
+            return;
+        }
         var exclusions = new List<string>();
         foreach (var rawLine in ClipboardExclusionsBox.Text.Split('\n'))
         {
@@ -220,10 +228,12 @@ public partial class SettingsWindow : Window
             var prefs = _core.GetPersonalization();
             prefs.ClipboardEnabled = ClipboardEnabledBox.IsChecked == true;
             prefs.ClipboardPaused = ClipboardPausedBox.IsChecked == true;
+            prefs.ClipboardRetentionDays = retentionDays;
             prefs.ClipboardExclusions = exclusions;
             var saved = _core.SetPersonalization(prefs);
             ClipboardEnabledBox.IsChecked = saved.ClipboardEnabled;
             ClipboardPausedBox.IsChecked = saved.ClipboardPaused;
+            ClipboardRetentionBox.Text = saved.ClipboardRetentionDays.ToString();
             ClipboardExclusionsBox.Text = string.Join("\n", saved.ClipboardExclusions);
             _onPersonalizationChanged?.Invoke();
             RefreshClipboardEntries();

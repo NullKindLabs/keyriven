@@ -32,6 +32,7 @@ public sealed class CoreResult
     [JsonPropertyName("iconRef")] public string IconRef { get; set; } = string.Empty;
     [JsonPropertyName("score")] public long Score { get; set; }
     [JsonPropertyName("actionable")] public bool Actionable { get; set; }
+    [JsonPropertyName("pinned")] public bool? Pinned { get; set; }
 }
 
 /// <summary>Result envelope for one query from the core.</summary>

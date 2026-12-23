@@ -36,6 +36,15 @@ public sealed class CoreBridgeTests : IDisposable
         }
     }
 
+    private static CoreApp TestApp(string id, string name) => new()
+    {
+        Id = id,
+        Name = name,
+        Subtitle = "Application",
+        IconRef = @"/Applications/" + name + ".app",
+        LaunchTarget = @"/Applications/" + name + ".app",
+    };
+
     private static List<CoreApp> SampleApps() => new()
     {
         new CoreApp
@@ -425,6 +434,125 @@ public sealed class CoreBridgeTests : IDisposable
         Assert.False(ClipboardSensitivity.IsZeroDwordFlag("CanIncludeInClipboardHistory", one));
         Assert.True(ClipboardSensitivity.IsZeroDwordFlag("CanUploadToCloudClipboard", zero));
         Assert.False(ClipboardSensitivity.IsZeroDwordFlag("CanUploadToCloudClipboard", null));
+    }
+
+    [Fact]
+    public void CommandsUsageRetentionAndClipboardManagementWorkThroughBridge()
+    {
+        using var core = new KeyrivenCoreBridge(_usagePath);
+        core.SetCatalog(new[]
+        {
+            TestApp("cbm", "CBM"),
+            TestApp("snap", "Snap"),
+        });
+        var now = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var prefs = core.GetPersonalization();
+        prefs.Snippets = new List<CoreSnippet> { new() { Name = "sig", Text = "Regards {date}" } };
+        prefs.ClipboardEnabled = true;
+        prefs.ClipboardExclusions = new List<string> { "password=" };
+        prefs.ClipboardRetentionDays = 1;
+        core.SetPersonalization(prefs);
+
+        var cb = core.Search("cb", now: now);
+        var command = cb.Results[0];
+        Assert.Equal("command:clipboard-history", command.Id);
+        Assert.Equal("command", command.Kind);
+        Assert.Equal("open_command", command.Action);
+        Assert.Equal("~", command.Value);
+        var sn = core.Search("sn", now: now);
+        Assert.Equal("command:snippets", sn.Results[0].Id);
+        Assert.Equal("!", sn.Results[0].Value);
+        var existingSnippet = core.Search("!sig", now: now, date: "2026-12-22");
+        Assert.Equal("Regards 2026-12-22", existingSnippet.Results[0].Value);
+
+        // Queries starting cb/sn remain normal app searches.
+        Assert.Equal("app:cbm", core.Search("cbm", now: now).Results[0].Id);
+        Assert.Equal("app:snap", core.Search("snap", now: now).Results[0].Id);
+        Assert.DoesNotContain(core.Search("cb report", now: now).Results, row => row.Kind == "command");
+        Assert.DoesNotContain(core.Search("sn something", now: now).Results, row => row.Kind == "command");
+
+        // User aliases win over command shortcut.
+        prefs = core.GetPersonalization();
+        prefs.Quicklinks = new List<CoreQuicklink>
+        {
+            new() { Label = "CB Link", Url = "https://example.com/cb", Alias = "cb" },
+        };
+        core.SetPersonalization(prefs);
+        var claimed = core.Search("cb", now: now);
+        Assert.Equal("quicklink", claimed.Results[0].Kind);
+        Assert.DoesNotContain(claimed.Results, row => row.Kind == "command");
+        prefs = core.GetPersonalization();
+        prefs.Quicklinks = new List<CoreQuicklink>();
+        core.SetPersonalization(prefs);
+
+        // Command usage is recorded by result id, bounded, hashed-only, persisted.
+        for (var index = 0; index < 12; index++)
+        {
+            Assert.True(core.RecordUse(command, now));
+        }
+        var boosted = core.Search("cb", now: now + 10);
+        Assert.InRange(boosted.Results[0].Score, 301, 350);
+        var rawUsage = File.ReadAllText(_usagePath);
+        Assert.DoesNotContain("clipboard-history", rawUsage, StringComparison.Ordinal);
+        Assert.DoesNotContain("Regards", rawUsage, StringComparison.Ordinal);
+        using var reloaded = new KeyrivenCoreBridge(_usagePath);
+        reloaded.SetCatalog(new[] { TestApp("cbm", "CBM") });
+        var persistedCommand = reloaded.Search("cb", now: now + 10);
+        Assert.InRange(persistedCommand.Results[0].Score, 301, 350);
+
+        // Plain search never leaks clipboard text; commands stay static.
+        var unpinned = reloaded.ClipboardRecord("secret clipboard alpha", "windows", now: now);
+        Assert.True(unpinned.Recorded);
+        var pinned = reloaded.ClipboardRecord("pinned keep note", "windows", now: now + 1);
+        Assert.True(pinned.Recorded);
+        Assert.NotNull(pinned.Id);
+        reloaded.ClipboardPin(pinned.Id!, true);
+        var plain = reloaded.Search("secret alpha", now: now + 2);
+        Assert.DoesNotContain(plain.Results, row => row.Kind == "clipboard");
+        Assert.DoesNotContain(plain.Results, row => row.Value.Contains("secret clipboard", StringComparison.Ordinal) || row.Title.Contains("secret", StringComparison.Ordinal));
+        var commandSearch = reloaded.Search("clipboard", now: now + 2);
+        Assert.DoesNotContain(commandSearch.Results, row => row.Kind == "clipboard");
+
+        var afterTwoDays = now + 2 * 86_400 + 5;
+        var clipRows = reloaded.Search("~", now: afterTwoDays);
+        var clipRow = Assert.Single(clipRows.Results);
+        Assert.Equal("clipboard:" + pinned.Id, clipRow.Id);
+        Assert.True(clipRow.Pinned);
+        var list = reloaded.ClipboardList();
+        Assert.Equal(1, list.RetentionDays);
+        Assert.True(Assert.Single(list.Entries).Pinned);
+        var pinnedActions = KeyrivenCoreBridge.ContextActions(clipRow, favorite: false);
+        Assert.Contains(pinnedActions, action => action.Kind == "unpin_clipboard");
+        Assert.Contains(pinnedActions, action => action.Kind == "delete_clipboard");
+        Assert.Contains(pinnedActions, action => action.Kind == "clear_clipboard");
+        Assert.DoesNotContain(pinnedActions, action => action.Kind == "pin_clipboard");
+
+        // Clear removes pinned entries and persists; retention preference survives.
+        Assert.Equal(1, reloaded.ClipboardClear());
+        using var afterClear = new KeyrivenCoreBridge(_usagePath);
+        Assert.Equal(1, afterClear.GetPersonalization().ClipboardRetentionDays);
+        Assert.Empty(afterClear.ClipboardList().Entries);
+        prefs = reloaded.GetPersonalization();
+        prefs.ClipboardRetentionDays = 0;
+        Assert.Throws<InvalidOperationException>(() => reloaded.SetPersonalization(prefs));
+        Assert.Equal(1, reloaded.GetPersonalization().ClipboardRetentionDays);
+
+        // Shortening then extending retention prunes expired entries on disk
+        // using the stricter window; they cannot reappear after restart.
+        var retentionPrefs = afterClear.GetPersonalization();
+        retentionPrefs.ClipboardRetentionDays = 30;
+        afterClear.SetPersonalization(retentionPrefs);
+        var oldNow = now > 10 * 86_400UL ? now - 10 * 86_400UL : 0UL;
+        Assert.True(afterClear.ClipboardRecord("shortened old secret", "windows", now: oldNow).Recorded);
+        retentionPrefs.ClipboardRetentionDays = 1;
+        afterClear.SetPersonalization(retentionPrefs);
+        retentionPrefs.ClipboardRetentionDays = 30;
+        afterClear.SetPersonalization(retentionPrefs);
+        var rawClipboard = File.ReadAllText(Path.Combine(_tempDirectory, "clipboard-history.json"));
+        Assert.DoesNotContain("shortened old secret", rawClipboard, StringComparison.Ordinal);
+        using var restarted = new KeyrivenCoreBridge(_usagePath);
+        Assert.Equal(30, restarted.GetPersonalization().ClipboardRetentionDays);
+        Assert.Empty(restarted.ClipboardList().Entries);
     }
 
 }

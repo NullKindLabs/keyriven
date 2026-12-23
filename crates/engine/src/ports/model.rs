@@ -7,6 +7,7 @@ pub const KIND_AI: &str = "ai";
 pub const KIND_SNIPPET: &str = "snippet";
 pub const KIND_QUICKLINK: &str = "quicklink";
 pub const KIND_CLIPBOARD: &str = "clipboard";
+pub const KIND_COMMAND: &str = "command";
 pub const KIND_HINT: &str = "hint";
 
 /// Built-in Keyriven Monitor launcher command catalog id. On an empty query
@@ -19,6 +20,7 @@ pub const ACTION_LAUNCH_APP: &str = "launch_app";
 pub const ACTION_OPEN_FILE: &str = "open_file";
 pub const ACTION_ASK_AI: &str = "ask_ai";
 pub const ACTION_OPEN_URL: &str = "open_url";
+pub const ACTION_OPEN_COMMAND: &str = "open_command";
 pub const ACTION_COPY: &str = "copy";
 pub const ACTION_NONE: &str = "none";
 
@@ -115,6 +117,10 @@ pub struct LaunchResult {
     pub icon_ref: String,
     pub score: i64,
     pub actionable: bool,
+    /// Present only for clipboard rows so contextual management actions can
+    /// label Pin/Unpin accurately without guessing from display text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
 }
 
 /// Result envelope returned to the native clients.

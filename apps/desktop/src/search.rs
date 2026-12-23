@@ -7,7 +7,7 @@
 
 use crate::catalog::AppEntry;
 use crate::settings::{normalize_alias, FavoriteRef, QuickLink};
-use std::collections::HashMap;
+use crate::usage::UsageStore;
 
 /// How a query should be routed. Routing is decided locally, before any I/O.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,26 +216,28 @@ pub fn score_quicklink(query: &str, quicklink: &QuickLink) -> Option<i64> {
     best
 }
 
-/// Rank apps with their scores. Empty query: most-used (and favorites) first,
-/// then name. Non-empty: fuzzy score plus usage and favorite boosts.
+/// Rank apps with their scores. Empty query: favorites first, then bounded
+/// usage boost and name. Non-empty: fuzzy text score plus a modest bounded
+/// usage boost (max 50), deterministic ties by name then id.
 pub fn rank_apps_scored<'a>(
     query: &str,
     apps: &'a [AppEntry],
-    usage: &HashMap<String, u64>,
+    usage: &UsageStore,
     favorites: &[FavoriteRef],
+    now: u64,
     limit: usize,
 ) -> Vec<(i64, &'a AppEntry)> {
     let q = query.trim();
     let mut scored: Vec<(i64, &AppEntry)> = Vec::new();
     if q.is_empty() {
         for app in apps {
-            let used = usage.get(&app.id).copied().unwrap_or(0) as i64;
+            let boost = usage.boost(&app.id, now);
             let favorite = if is_favorite_app(favorites, app) {
                 100_000
             } else {
                 0
             };
-            scored.push((favorite + used * 10, app));
+            scored.push((favorite + boost, app));
         }
         scored.sort_by(|a, b| {
             b.0.cmp(&a.0)
@@ -245,13 +247,13 @@ pub fn rank_apps_scored<'a>(
     } else {
         for app in apps {
             if let Some(s) = score_app(q, app) {
-                let used = usage.get(&app.id).copied().unwrap_or(0) as i64;
+                let boost = usage.boost(&app.id, now);
                 let favorite = if is_favorite_app(favorites, app) {
                     40
                 } else {
                     0
                 };
-                scored.push((s + used * 5 + favorite, app));
+                scored.push((s + boost + favorite, app));
             }
         }
         scored.sort_by(|a, b| {
@@ -264,15 +266,16 @@ pub fn rank_apps_scored<'a>(
     scored
 }
 
-/// Rank apps for `query`. Empty query: most-used first, then name.
-/// Non-empty: fuzzy score plus a small usage boost. Bounded by `limit`.
+/// Rank apps for `query`. Empty query: favored/most-used first, then name.
+/// Non-empty: fuzzy score plus bounded usage/favorite boosts.
 pub fn rank_apps<'a>(
     query: &str,
     apps: &'a [AppEntry],
-    usage: &HashMap<String, u64>,
+    usage: &UsageStore,
+    now: u64,
     limit: usize,
 ) -> Vec<&'a AppEntry> {
-    rank_apps_scored(query, apps, usage, &[], limit)
+    rank_apps_scored(query, apps, usage, &[], now, limit)
         .into_iter()
         .map(|(_, app)| app)
         .collect()
@@ -377,14 +380,16 @@ mod tests {
     #[test]
     fn ranking_prefers_name_match_and_usage_breaks_ties() {
         let apps = vec![app("Files"), app("Firefox"), app("Firewall")];
-        let usage = HashMap::new();
-        let ranked = rank_apps("fire", &apps, &usage, 10);
+        let usage = UsageStore::default();
+        let ranked = rank_apps("fire", &apps, &usage, 1_760_000_000, 10);
         assert_eq!(ranked[0].name, "Firefox");
 
-        let mut usage = HashMap::new();
-        usage.insert("Firefox.desktop".to_string(), 3);
-        usage.insert("Firewall.desktop".to_string(), 0);
-        let ranked = rank_apps("", &apps, &usage, 2);
+        let now = 1_760_000_000u64;
+        let mut usage = UsageStore::default();
+        for _ in 0..3 {
+            usage.record_success("Firefox.desktop", now);
+        }
+        let ranked = rank_apps("", &apps, &usage, now + 10, 2);
         assert_eq!(ranked[0].name, "Firefox");
         assert_eq!(ranked.len(), 2); // bounded
     }
@@ -431,5 +436,22 @@ mod tests {
         }];
         assert!(is_favorite_quicklink(&favorites, &gh));
         assert!(!is_favorite_quicklink(&favorites, &docs));
+    }
+    #[test]
+    fn bounded_usage_boost_preserves_text_relevance() {
+        let now = 1_760_000_000u64;
+        let mut weak = app("Rxxexxpxxoxxrxt");
+        weak.name = "Rxxexxpxxoxxrxt".to_string();
+        let strong = app("Report");
+        let apps = vec![strong, weak];
+        let mut usage = UsageStore::default();
+        for _ in 0..100 {
+            usage.record_success("Rxxexxpxxoxxrxt.desktop", now);
+        }
+        let ranked = rank_apps_scored("report", &apps, &usage, &[], now + 10, 10);
+        assert_eq!(ranked[0].1.name, "Report");
+        assert!(ranked[1].0 <= 260, "bonus must stay modest/bounded");
+        let again = rank_apps_scored("report", &apps, &usage, &[], now + 10, 10);
+        assert_eq!(ranked, again);
     }
 }

@@ -135,7 +135,7 @@
             <TextBlock Margin="0,6,0,0"
                        TextWrapping="Wrap"
                        Foreground="{DynamicResource SecondaryTextBrush}"
-                       Text="Local text only — never uploaded, logged, or sent over the network. Auto-removed after 7 days unless pinned; bounded to 100 entries, 64 KiB each and 1 MiB total. Sensitive platform clipboard markers and exclusions are skipped. Limitation: apps that do not mark secrets can still be copied; pause capture when copying secrets. Save settings before capturing."/>
+                       Text="Local text only — never uploaded, logged, or sent over the network. Unpinned entries expire after the configured retention window (1–365 days, default 7); pinned entries stay until unpinned or cleared. Bounded to 100 entries, 64 KiB each and 1 MiB total. Clear Clipboard History removes all entries, including pinned ones. Sensitive platform clipboard markers and exclusions are skipped. Limitation: apps that do not mark secrets can still be copied; pause capture when copying secrets. Save settings before capturing."/>
             <CheckBox x:Name="ClipboardEnabledBox"
                       Margin="0,10,0,0"
                       Content="Save local clipboard history (opt-in, text only)"
@@ -144,6 +144,18 @@
                       Margin="0,6,0,0"
                       Content="Pause clipboard capture"
                       AutomationProperties.Name="Pause clipboard capture"/>
+            <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                <TextBlock Text="Retention for unpinned entries (days, 1–365)"
+                           VerticalAlignment="Center"
+                           Foreground="{DynamicResource SecondaryTextBrush}"/>
+                <TextBox x:Name="ClipboardRetentionBox"
+                         Width="64"
+                         Height="28"
+                         Margin="10,0,0,0"
+                         VerticalContentAlignment="Center"
+                         AutomationProperties.Name="Clipboard retention days for unpinned entries"
+                         AutomationProperties.HelpText="Enter a whole number from 1 to 365 days. Pinned entries are kept until unpinned or cleared."/>
+            </StackPanel>
             <TextBlock Margin="0,10,0,4"
                        Text="Clipboard exclusions (one case-insensitive substring per line)"/>
             <TextBox x:Name="ClipboardExclusionsBox"

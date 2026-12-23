@@ -192,4 +192,71 @@ final class LauncherFeatureTests: XCTestCase {
         XCTAssertNil(controller.handleLocalKeyDown(enter))
         XCTAssertFalse(controller.isVisible, "copy action hides the palette")
     }
+    func testCommandOpensClipboardModeAndClipboardRowsExposeManagementActions() throws {
+        XCTAssertTrue(Thread.isMainThread)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("keyriven-command-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let core = try KeyrivenCore(usagePath: directory.appendingPathComponent("usage.json").path)
+        _ = try core.setPersonalization(CorePersonalization(clipboardEnabled: true))
+        let now = UInt64(Date().timeIntervalSince1970)
+        let recorded = core.clipboardRecord(text: "clipboard management note", source: "macos", now: now)
+        XCTAssertTrue(recorded.recorded)
+        let controller = LauncherController(core: core, apps: [], fileSearch: StubFileSearch())
+        defer {
+            controller.shutdown()
+            controller.hidePalette()
+            controller.paletteWindow.orderOut(nil)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        controller.showPalette()
+        controller.paletteWindow.makeKeyAndOrderFront(nil)
+        _ = controller.paletteWindow.makeFirstResponder(controller.searchField)
+        let deadline = Date().addingTimeInterval(1.0)
+        while Date() < deadline && !(controller.paletteWindow.isVisible && controller.searchField.currentEditor() != nil) {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+        }
+        let editor = try XCTUnwrap(controller.searchField.currentEditor() as? NSTextView)
+        editor.insertText("cb", replacementRange: NSRange(location: 0, length: 0))
+        XCTAssertEqual(controller.currentResultIDs.first, "command:clipboard-history")
+        XCTAssertTrue(controller.footerHintText.contains("Open command"))
+
+        let enter = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: controller.paletteWindow.windowNumber,
+            context: nil,
+            characters: "\r",
+            charactersIgnoringModifiers: "\r",
+            isARepeat: false,
+            keyCode: 36
+        ))
+        XCTAssertNil(controller.handleLocalKeyDown(enter))
+        XCTAssertEqual(controller.searchField.stringValue, "~")
+        let clipID = try XCTUnwrap(recorded.id)
+        XCTAssertEqual(controller.currentResultIDs.first, "clipboard:\(clipID)")
+
+        let tab = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: controller.paletteWindow.windowNumber,
+            context: nil,
+            characters: "\t",
+            charactersIgnoringModifiers: "\t",
+            isARepeat: false,
+            keyCode: 48
+        ))
+        XCTAssertNil(controller.handleLocalKeyDown(tab))
+        XCTAssertTrue(controller.isActionPanelVisible)
+        XCTAssertEqual(
+            controller.currentContextActions.map(\.kind),
+            ["copy", "preview", "pin_clipboard", "delete_clipboard", "clear_clipboard"]
+        )
+    }
+
 }

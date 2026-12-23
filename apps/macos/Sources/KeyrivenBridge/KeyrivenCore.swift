@@ -64,6 +64,7 @@ public enum CoreResultKind: String {
     case snippet
     case quicklink
     case clipboard
+    case command
     case hint
 }
 
@@ -72,6 +73,7 @@ public enum CoreAction: String {
     case openFile = "open_file"
     case askAi = "ask_ai"
     case openUrl = "open_url"
+    case openCommand = "open_command"
     case copy
     case none
 }
@@ -88,6 +90,8 @@ public struct CoreResult: Codable, Equatable, Identifiable {
     public var iconRef: String
     public var score: Int64
     public var actionable: Bool
+    /// Present on clipboard rows so Pin/Unpin actions label accurately.
+    public var pinned: Bool?
 
     public init(
         id: String,
@@ -98,7 +102,8 @@ public struct CoreResult: Codable, Equatable, Identifiable {
         value: String,
         iconRef: String,
         score: Int64,
-        actionable: Bool
+        actionable: Bool,
+        pinned: Bool? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -109,6 +114,7 @@ public struct CoreResult: Codable, Equatable, Identifiable {
         self.iconRef = iconRef
         self.score = score
         self.actionable = actionable
+        self.pinned = pinned
     }
 
     public var resultKind: CoreResultKind {
@@ -325,6 +331,7 @@ public struct CorePersonalization: Codable, Equatable {
     public var clipboardEnabled: Bool
     public var clipboardPaused: Bool
     public var clipboardExclusions: [String]
+    public var clipboardRetentionDays: Int
 
     public init(
         favorites: [CoreFavorite] = [],
@@ -332,7 +339,8 @@ public struct CorePersonalization: Codable, Equatable {
         snippets: [CoreSnippet] = [],
         clipboardEnabled: Bool = false,
         clipboardPaused: Bool = false,
-        clipboardExclusions: [String] = []
+        clipboardExclusions: [String] = [],
+        clipboardRetentionDays: Int = 7
     ) {
         self.favorites = favorites
         self.quicklinks = quicklinks
@@ -340,6 +348,7 @@ public struct CorePersonalization: Codable, Equatable {
         self.clipboardEnabled = clipboardEnabled
         self.clipboardPaused = clipboardPaused
         self.clipboardExclusions = clipboardExclusions
+        self.clipboardRetentionDays = clipboardRetentionDays
     }
 
     public init(from decoder: Decoder) throws {
@@ -350,6 +359,7 @@ public struct CorePersonalization: Codable, Equatable {
         clipboardEnabled = try container.decodeIfPresent(Bool.self, forKey: .clipboardEnabled) ?? false
         clipboardPaused = try container.decodeIfPresent(Bool.self, forKey: .clipboardPaused) ?? false
         clipboardExclusions = try container.decodeIfPresent([String].self, forKey: .clipboardExclusions) ?? []
+        clipboardRetentionDays = try container.decodeIfPresent(Int.self, forKey: .clipboardRetentionDays) ?? 7
     }
 }
 
@@ -501,6 +511,7 @@ private struct ContextActionRequestPayload: Encodable {
     let kind: String
     let action: String
     let favorite: Bool
+    let pinned: Bool
 }
 
 private struct ClipboardQueryPayload: Encodable {
@@ -608,7 +619,10 @@ public final class KeyrivenCore {
         value: String,
         now: UInt64 = UInt64(Date().timeIntervalSince1970)
     ) -> Bool {
-        guard kind == CoreResultKind.app.rawValue || kind == CoreResultKind.file.rawValue else {
+        guard kind == CoreResultKind.app.rawValue
+            || kind == CoreResultKind.file.rawValue
+            || kind == CoreResultKind.command.rawValue
+        else {
             return false
         }
         return kind.withCString { kindPointer in
@@ -624,7 +638,10 @@ public final class KeyrivenCore {
         for result: CoreResult,
         now: UInt64 = UInt64(Date().timeIntervalSince1970)
     ) -> Bool {
-        recordUse(kind: result.kind, value: result.value, now: now)
+        if result.resultKind == .command {
+            return recordUse(kind: "command", value: result.id, now: now)
+        }
+        return recordUse(kind: result.kind, value: result.value, now: now)
     }
 
     /// Current local date formatted as YYYY-MM-DD for `{date}` snippets.
@@ -703,7 +720,8 @@ public final class KeyrivenCore {
         let payload = ContextActionRequestPayload(
             kind: result.kind,
             action: result.action,
-            favorite: favorite
+            favorite: favorite,
+            pinned: result.pinned ?? false
         )
         guard let data = try? JSONEncoder().encode(payload),
               let json = String(data: data, encoding: .utf8),

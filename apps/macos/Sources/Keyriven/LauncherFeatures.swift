@@ -415,8 +415,8 @@ final class LauncherSettingsWindowController: NSWindowController {
         ])
 
         let note = NSTextField(
-            wrappingLabelWithString: "Quicklinks open http/https URLs locally. Use one per line: Label | https://example.com | alias (alias optional, for example gh). "
-                + "Snippets are plain text copied with !name; use {date} for today's date and \\n for newlines. Nothing leaves this Mac."
+            wrappingLabelWithString: "Quicklinks open http/https URLs locally. Use one per line: Label | https://example.com | alias (alias optional, for example gh; user aliases win over launcher command shortcuts). "
+                + "Snippets are plain text copied with !name; use {date} for today's date and \\n for newlines. Launcher commands: Clipboard History (cb or ~) and Snippets (sn or !). Nothing leaves this Mac."
         )
         note.font = NSFont.systemFont(ofSize: 12)
         note.textColor = .secondaryLabelColor
@@ -539,6 +539,7 @@ final class ClipboardHistoryWindowController: NSWindowController,
     private let onChanged: () -> Void
     let enabledCheck = NSButton(checkboxWithTitle: "Save local clipboard history (opt-in, text only)", target: nil, action: nil)
     let pausedCheck = NSButton(checkboxWithTitle: "Pause clipboard capture", target: nil, action: nil)
+    let retentionField = NSTextField(frame: .zero)
     let exclusionsTextView = NSTextView(frame: .zero)
     let searchField = NSTextField()
     let statusLabel = NSTextField(labelWithString: "")
@@ -588,7 +589,8 @@ final class ClipboardHistoryWindowController: NSWindowController,
 
         let limitations = NSTextField(
             wrappingLabelWithString: "Local text only — never uploaded, logged, or sent over the network. "
-                + "Auto-removed after 7 days unless pinned; bounded to 100 entries, 64 KiB each and 1 MiB total. "
+                + "Unpinned entries expire after the configured retention window (1–365 days, default 7); pinned entries stay until unpinned or cleared. "
+                + "Bounded to 100 entries, 64 KiB each and 1 MiB total. Clear History removes all saved entries, including pinned ones. "
                 + "Clipboard content marked sensitive (password managers/transient markers) and exclusions are skipped. "
                 + "Limitations: apps that do not mark secrets can still be copied; pause capture when copying secrets."
         )
@@ -604,6 +606,20 @@ final class ClipboardHistoryWindowController: NSWindowController,
         pausedCheck.action = #selector(settingsCheckChanged(_:))
         pausedCheck.setAccessibilityLabel("Pause clipboard capture")
         stack.addArrangedSubview(pausedCheck)
+
+        let retentionRow = NSStackView()
+        retentionRow.orientation = .horizontal
+        retentionRow.spacing = 8
+        let retentionLabel = NSTextField(labelWithString: "Retention for unpinned entries (days, 1–365)")
+        retentionLabel.font = NSFont.systemFont(ofSize: 12)
+        retentionLabel.setAccessibilityRole(.staticText)
+        retentionField.translatesAutoresizingMaskIntoConstraints = false
+        retentionField.widthAnchor.constraint(equalToConstant: 64).isActive = true
+        retentionField.setAccessibilityLabel("Clipboard retention days for unpinned entries")
+        retentionField.setAccessibilityHelp("Enter a number from 1 to 365 days. Pinned entries are kept until unpinned or cleared.")
+        retentionRow.addArrangedSubview(retentionLabel)
+        retentionRow.addArrangedSubview(retentionField)
+        stack.addArrangedSubview(retentionRow)
 
         let exclusionsLabel = NSTextField(labelWithString: "Clipboard exclusions (one substring per line)")
         exclusionsLabel.font = NSFont.systemFont(ofSize: 12)
@@ -700,6 +716,7 @@ final class ClipboardHistoryWindowController: NSWindowController,
         let prefs = (try? core.personalization()) ?? CorePersonalization()
         enabledCheck.state = prefs.clipboardEnabled ? .on : .off
         pausedCheck.state = prefs.clipboardPaused ? .on : .off
+        retentionField.stringValue = String(prefs.clipboardRetentionDays)
         exclusionsTextView.string = prefs.clipboardExclusions.joined(separator: "\n")
         reloadEntries()
     }
@@ -738,14 +755,22 @@ final class ClipboardHistoryWindowController: NSWindowController,
     }
 
     private func applyClipboardPreferences(showStatus: Bool) {
+        let retentionText = retentionField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let retentionDays = Int(retentionText), (1...365).contains(retentionDays) else {
+            refreshFromCore()
+            setStatus("Clipboard retention must be a whole number from 1 to 365 days.", error: true)
+            return
+        }
         do {
             var prefs = try core.personalization()
             prefs.clipboardEnabled = enabledCheck.state == .on
             prefs.clipboardPaused = pausedCheck.state == .on
+            prefs.clipboardRetentionDays = retentionDays
             prefs.clipboardExclusions = parsedExclusions()
             let saved = try core.setPersonalization(prefs)
             enabledCheck.state = saved.clipboardEnabled ? .on : .off
             pausedCheck.state = saved.clipboardPaused ? .on : .off
+            retentionField.stringValue = String(saved.clipboardRetentionDays)
             exclusionsTextView.string = saved.clipboardExclusions.joined(separator: "\n")
             onChanged()
             reloadEntries()

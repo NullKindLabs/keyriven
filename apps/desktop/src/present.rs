@@ -6,14 +6,15 @@
 
 use crate::catalog::AppEntry;
 use crate::clipboard::{visible_entries, ClipboardEntry};
+use crate::commands::{rank_commands, COMMANDS, PRIORITY_NORMAL};
 use crate::engine::{Action, EngineItem};
 use crate::search::{
     ai_question, fuzzy_score, is_favorite_app, is_favorite_quicklink, is_favorite_snippet,
     plain_engine_query, rank_apps_scored, route, score_quicklink, Route,
 };
-use crate::settings::{FavoriteRef, QuickLink};
+use crate::settings::{normalize_alias, FavoriteRef, QuickLink};
 use crate::snippets::{expand_snippet, snippet_preview, Snippet};
-use std::collections::HashMap;
+use crate::usage::UsageStore;
 
 pub const MAX_APP_ROWS: usize = 8;
 pub const MAX_QUICKLINK_ROWS_EMPTY: usize = 6;
@@ -52,6 +53,12 @@ pub enum RowKind {
         pinned: bool,
         source: String,
     },
+    Command {
+        id: String,
+        title: String,
+        subtitle: String,
+        prefix: String,
+    },
     Engine(EngineItem),
     AiSubmit,
     AiAnswer(String),
@@ -69,7 +76,7 @@ impl RowKind {
 pub struct RowContext<'a> {
     pub query: &'a str,
     pub apps: &'a [AppEntry],
-    pub usage: &'a HashMap<String, u64>,
+    pub usage: &'a UsageStore,
     pub quicklinks: &'a [QuickLink],
     pub snippets: &'a [Snippet],
     pub favorites: &'a [FavoriteRef],
@@ -77,6 +84,7 @@ pub struct RowContext<'a> {
     pub clipboard_enabled: bool,
     pub clipboard_paused: bool,
     pub clipboard_background_available: bool,
+    pub clipboard_retention_days: u32,
     pub now: u64,
     pub date: &'a str,
     pub engine_items: &'a [EngineItem],
@@ -88,7 +96,14 @@ pub struct RowContext<'a> {
 fn local_rows(query: &str, ctx: &RowContext<'_>, rows: &mut Vec<RowKind>) {
     let q = query.trim();
     if q.is_empty() {
-        let ranked = rank_apps_scored("", ctx.apps, ctx.usage, ctx.favorites, ctx.apps.len());
+        let ranked = rank_apps_scored(
+            "",
+            ctx.apps,
+            ctx.usage,
+            ctx.favorites,
+            ctx.now,
+            ctx.apps.len(),
+        );
         let mut app_rows = 0usize;
         let mut favorite_quicklink_urls: Vec<&str> = Vec::new();
         for (_, app) in &ranked {
@@ -134,11 +149,18 @@ fn local_rows(query: &str, ctx: &RowContext<'_>, rows: &mut Vec<RowKind>) {
         return;
     }
 
-    let mut merged: Vec<(i64, RowKind)> = Vec::new();
-    for (score, app) in rank_apps_scored(q, ctx.apps, ctx.usage, ctx.favorites, MAX_APP_ROWS) {
-        merged.push((score, RowKind::App(app.id.clone())));
+    // Explicit priority tiers applied before truncation: exact user
+    // quicklink aliases (0) > unclaimed built-in cb/sn (1, from rank_commands)
+    // > normal apps/quicklinks/command text matches (2).
+    const PRIORITY_EXACT_USER_ALIAS: u8 = 0;
+    let lower = q.to_lowercase();
+    let mut merged: Vec<(u8, i64, RowKind)> = Vec::new();
+    for (score, app) in
+        rank_apps_scored(q, ctx.apps, ctx.usage, ctx.favorites, ctx.now, MAX_APP_ROWS)
+    {
+        merged.push((PRIORITY_NORMAL, score, RowKind::App(app.id.clone())));
     }
-    let mut quicklinks: Vec<(i64, &QuickLink)> = ctx
+    let mut quicklinks: Vec<(u8, i64, &QuickLink)> = ctx
         .quicklinks
         .iter()
         .filter_map(|ql| {
@@ -148,19 +170,49 @@ fn local_rows(query: &str, ctx: &RowContext<'_>, rows: &mut Vec<RowKind>) {
             } else {
                 0
             };
-            Some((score + favorite_boost, ql))
+            let priority = if !ql.alias.is_empty() && normalize_alias(&ql.alias) == lower {
+                PRIORITY_EXACT_USER_ALIAS
+            } else {
+                PRIORITY_NORMAL
+            };
+            Some((priority, score + favorite_boost, ql))
         })
         .collect();
     quicklinks.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.label.to_lowercase().cmp(&b.1.label.to_lowercase()))
-            .then_with(|| a.1.url.cmp(&b.1.url))
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.label.to_lowercase().cmp(&b.2.label.to_lowercase()))
+            .then_with(|| a.2.url.cmp(&b.2.url))
     });
-    for (score, ql) in quicklinks.into_iter().take(MAX_QUICKLINK_ROWS_EMPTY) {
-        merged.push((score, RowKind::QuickLink(ql.label.clone(), ql.url.clone())));
+    for (priority, score, ql) in quicklinks.into_iter().take(MAX_QUICKLINK_ROWS_EMPTY) {
+        merged.push((
+            priority,
+            score,
+            RowKind::QuickLink(ql.label.clone(), ql.url.clone()),
+        ));
     }
-    merged.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (_, kind) in merged {
+    for (priority, score, command) in rank_commands(
+        q,
+        COMMANDS,
+        ctx.apps,
+        ctx.quicklinks,
+        ctx.usage,
+        ctx.now,
+        MAX_APP_ROWS,
+    ) {
+        merged.push((
+            priority,
+            score,
+            RowKind::Command {
+                id: command.id.to_string(),
+                title: command.title.to_string(),
+                subtitle: command.subtitle.to_string(),
+                prefix: command.prefix.to_string(),
+            },
+        ));
+    }
+    merged.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, kind) in merged {
         rows.push(kind);
     }
 }
@@ -242,7 +294,12 @@ pub fn compute_rows(ctx: &RowContext<'_>) -> Vec<RowKind> {
                 ));
             } else {
                 let rest = query.trim().strip_prefix('~').unwrap_or("").trim();
-                let entries = visible_entries(ctx.clipboard_entries, rest, ctx.now);
+                let entries = visible_entries(
+                    ctx.clipboard_entries,
+                    rest,
+                    ctx.now,
+                    ctx.clipboard_retention_days,
+                );
                 if entries.is_empty() {
                     let text = if ctx.clipboard_paused {
                         "Clipboard history is paused — existing entries remain searchable; resume in Settings"
@@ -274,7 +331,9 @@ pub fn compute_rows(ctx: &RowContext<'_>) -> Vec<RowKind> {
             if let Some(notice) = ctx.engine_notice {
                 rows.push(RowKind::Status(notice.to_string()));
             }
-            for (_, app) in rank_apps_scored(q, ctx.apps, ctx.usage, ctx.favorites, MAX_APP_ROWS) {
+            for (_, app) in
+                rank_apps_scored(q, ctx.apps, ctx.usage, ctx.favorites, ctx.now, MAX_APP_ROWS)
+            {
                 rows.push(RowKind::App(app.id.clone()));
             }
         }
@@ -293,9 +352,14 @@ pub fn compute_rows(ctx: &RowContext<'_>) -> Vec<RowKind> {
                     if let Some(notice) = ctx.engine_notice {
                         rows.push(RowKind::Status(notice.to_string()));
                     }
-                    for (_, app) in
-                        rank_apps_scored(plain, ctx.apps, ctx.usage, ctx.favorites, MAX_APP_ROWS)
-                    {
+                    for (_, app) in rank_apps_scored(
+                        plain,
+                        ctx.apps,
+                        ctx.usage,
+                        ctx.favorites,
+                        ctx.now,
+                        MAX_APP_ROWS,
+                    ) {
                         rows.push(RowKind::App(app.id.clone()));
                     }
                 }
@@ -313,7 +377,7 @@ pub fn compute_rows(ctx: &RowContext<'_>) -> Vec<RowKind> {
     }
     if rows.is_empty() {
         rows.push(RowKind::Status(
-            "No results — try an app name, /file, =2+2, >command, @tool, ? question, !snippet or ~clipboard"
+            "No results — try an app name, /file, =2+2, >command, @tool, ? question, !snippet, ~clipboard, or commands Clipboard History / Snippets"
                 .to_string(),
         ));
     }
@@ -399,6 +463,7 @@ const WEB_ICONS: &[&str] = &["web-browser-symbolic"];
 const TEXT_ICONS: &[&str] = &["text-x-generic-symbolic"];
 const RUN_ICONS: &[&str] = &["system-run-symbolic"];
 const CLIPBOARD_ICONS: &[&str] = &["edit-paste-symbolic", "edit-paste"];
+const COMMAND_ICONS: &[&str] = &["utilities-terminal-symbolic", "system-run-symbolic"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowCopy {
@@ -531,6 +596,24 @@ pub fn row_copy(kind: &RowKind, apps: &[AppEntry]) -> RowCopy {
                 accessible: accessible_label(&title, Some(&subtitle), meta, action),
                 title,
                 subtitle: Some(subtitle),
+                subtitle_wrap: false,
+                meta,
+                action,
+            }
+        }
+        RowKind::Command {
+            title, subtitle, ..
+        } => {
+            let meta = Some("Command");
+            let action = Some(EnterAction::Open);
+            RowCopy {
+                icon: RowIcon::Symbolic {
+                    candidates: COMMAND_ICONS,
+                    fallback: "›".to_string(),
+                },
+                accessible: accessible_label(title, Some(subtitle), meta, action),
+                title: title.clone(),
+                subtitle: Some(subtitle.clone()),
                 subtitle_wrap: false,
                 meta,
                 action,
@@ -721,7 +804,19 @@ pub fn context_actions(
                 },
                 label: if *pinned { "Unpin" } else { "Pin" },
             },
+            ContextAction {
+                id: "delete_clipboard",
+                label: "Delete item",
+            },
+            ContextAction {
+                id: "clear_clipboard",
+                label: "Clear history…",
+            },
         ],
+        RowKind::Command { .. } => vec![ContextAction {
+            id: "open_command",
+            label: "Open",
+        }],
         RowKind::Engine(item) => match item.action {
             Action::Copy => vec![ContextAction {
                 id: "copy",
@@ -902,7 +997,7 @@ mod tests {
             app("Calculator", "Calculator", "Do math"),
             app("Files", "File Manager", "Browse files"),
         ];
-        let usage = HashMap::new();
+        let usage = UsageStore::default();
         let qls = quicklinks();
         let ctx = RowContext {
             query: "",
@@ -919,6 +1014,7 @@ mod tests {
             clipboard_enabled: false,
             clipboard_paused: false,
             clipboard_background_available: true,
+            clipboard_retention_days: 7,
             now: 1_760_000_000,
             date: "2026-12-22",
         };
@@ -938,7 +1034,7 @@ mod tests {
     #[test]
     fn all_modes_still_produce_rows() {
         let apps = vec![app("Terminal", "Terminal", "Run commands")];
-        let usage = HashMap::new();
+        let usage = UsageStore::default();
         let qls = quicklinks();
         let items = vec![item("4", "Calculator", Action::Copy, "4")];
 
@@ -958,6 +1054,7 @@ mod tests {
             clipboard_enabled: false,
             clipboard_paused: false,
             clipboard_background_available: true,
+            clipboard_retention_days: 7,
             now: 1_760_000_000,
             date: "2026-12-22",
         };
@@ -982,6 +1079,7 @@ mod tests {
             clipboard_enabled: false,
             clipboard_paused: false,
             clipboard_background_available: true,
+            clipboard_retention_days: 7,
             now: 1_760_000_000,
             date: "2026-12-22",
         };
@@ -1004,6 +1102,7 @@ mod tests {
             clipboard_enabled: false,
             clipboard_paused: false,
             clipboard_background_available: true,
+            clipboard_retention_days: 7,
             now: 1_760_000_000,
             date: "2026-12-22",
         };
@@ -1027,6 +1126,7 @@ mod tests {
             clipboard_enabled: false,
             clipboard_paused: false,
             clipboard_background_available: true,
+            clipboard_retention_days: 7,
             now: 1_760_000_000,
             date: "2026-12-22",
         };
@@ -1046,6 +1146,7 @@ mod tests {
             clipboard_enabled: false,
             clipboard_paused: false,
             clipboard_background_available: true,
+            clipboard_retention_days: 7,
             now: 1_760_000_000,
             date: "2026-12-22",
         };
@@ -1069,6 +1170,7 @@ mod tests {
             clipboard_enabled: false,
             clipboard_paused: false,
             clipboard_background_available: true,
+            clipboard_retention_days: 7,
             now: 1_760_000_000,
             date: "2026-12-22",
         };
@@ -1105,6 +1207,7 @@ mod tests {
             clipboard_enabled: false,
             clipboard_paused: false,
             clipboard_background_available: true,
+            clipboard_retention_days: 7,
             now: 1_760_000_000,
             date: "2026-12-22",
         };
@@ -1298,7 +1401,7 @@ mod tests {
             app("Calculator", "Calculator", "Do math"),
             app("Files", "Files", "Browse"),
         ];
-        let usage = HashMap::new();
+        let usage = UsageStore::default();
         let qls = quicklinks();
         let snippets = vec![crate::snippets::Snippet {
             name: "sig".to_string(),
@@ -1329,6 +1432,7 @@ mod tests {
             clipboard_enabled: false,
             clipboard_paused: false,
             clipboard_background_available: true,
+            clipboard_retention_days: 7,
             now: 1_760_000_000,
             date: "2026-12-22",
             engine_items: &[],
@@ -1386,10 +1490,11 @@ mod tests {
 
     #[test]
     fn clipboard_route_is_opt_in_bounded_and_searchable() {
+        let empty_usage = UsageStore::default();
         let base = RowContext {
             query: "~",
             apps: &[],
-            usage: &HashMap::new(),
+            usage: &empty_usage,
             quicklinks: &[],
             snippets: &[],
             favorites: &[],
@@ -1397,6 +1502,7 @@ mod tests {
             clipboard_enabled: false,
             clipboard_paused: false,
             clipboard_background_available: false,
+            clipboard_retention_days: 7,
             now: 1_760_000_000,
             date: "2026-12-22",
             engine_items: &[],
@@ -1487,5 +1593,448 @@ mod tests {
                 ));
             }
         }
+    }
+    #[test]
+    fn launcher_commands_are_searchable_alias_exact_and_respect_user_aliases() {
+        let apps = vec![
+            app("CBM", "CBM", "Tool"),
+            app("Snap", "Snap", "Utility"),
+            app("Calculator", "Calculator", "Math"),
+        ];
+        let usage = UsageStore::default();
+        let qls = quicklinks();
+        let ctx = RowContext {
+            query: "",
+            apps: &apps,
+            usage: &usage,
+            quicklinks: &qls,
+            snippets: &[],
+            favorites: &[],
+            clipboard_entries: &[],
+            clipboard_enabled: true,
+            clipboard_paused: false,
+            clipboard_background_available: true,
+            clipboard_retention_days: 7,
+            now: 1_760_000_000,
+            date: "2026-12-22",
+            engine_items: &[],
+            engine_pending: false,
+            engine_notice: None,
+            ai_pending: false,
+        };
+        let cb = compute_rows(&RowContext { query: "cb", ..ctx });
+        assert_eq!(
+            cb[0],
+            RowKind::Command {
+                id: "command:clipboard-history".to_string(),
+                title: "Clipboard History".to_string(),
+                subtitle: "Command · Search local clipboard history (cb or ~)".to_string(),
+                prefix: "~".to_string(),
+            }
+        );
+        let sn = compute_rows(&RowContext { query: "sn", ..ctx });
+        assert_eq!(
+            sn[0],
+            RowKind::Command {
+                id: "command:snippets".to_string(),
+                title: "Snippets".to_string(),
+                subtitle: "Command · Search and copy local snippets (sn or !)".to_string(),
+                prefix: "!".to_string(),
+            }
+        );
+        for query in ["clipboard", "clipboard history", "snippets"] {
+            let rows = compute_rows(&RowContext { query, ..ctx });
+            assert!(
+                rows.iter()
+                    .any(|row| matches!(row, RowKind::Command { .. })),
+                "{query}: {rows:?}"
+            );
+        }
+
+        // Normal app searches starting with cb/sn are not stolen.
+        let cbm = compute_rows(&RowContext {
+            query: "cbm",
+            ..ctx
+        });
+        assert_eq!(cbm[0], RowKind::App("CBM.desktop".to_string()));
+        assert!(cbm
+            .iter()
+            .all(|row| !matches!(row, RowKind::Command { .. })));
+        let snap = compute_rows(&RowContext {
+            query: "snap",
+            ..ctx
+        });
+        assert_eq!(snap[0], RowKind::App("Snap.desktop".to_string()));
+        assert!(snap
+            .iter()
+            .all(|row| !matches!(row, RowKind::Command { .. })));
+        for query in ["cb report", "cb something", "sn something", "cbx", "snx"] {
+            let rows = compute_rows(&RowContext { query, ..ctx });
+            assert!(
+                rows.iter()
+                    .all(|row| !matches!(row, RowKind::Command { .. })),
+                "{query}: {rows:?}"
+            );
+        }
+
+        // Exact user quicklink alias wins and suppresses the command alias.
+        let claimed = vec![QuickLink {
+            label: "CB Link".to_string(),
+            url: "https://example.com/cb".to_string(),
+            alias: "cb".to_string(),
+        }];
+        let alias_rows = compute_rows(&RowContext {
+            query: "cb",
+            quicklinks: &claimed,
+            ..ctx
+        });
+        assert!(matches!(&alias_rows[0], RowKind::QuickLink(label, _) if label == "CB Link"));
+        assert!(alias_rows
+            .iter()
+            .all(|row| !matches!(row, RowKind::Command { .. })));
+    }
+
+    #[test]
+    fn command_usage_boost_is_bounded_and_deterministic() {
+        let apps: Vec<AppEntry> = Vec::new();
+        let qls = quicklinks();
+        let now = 1_760_000_000u64;
+        let mut usage = UsageStore::default();
+        for _ in 0..100 {
+            usage.record_success("command:clipboard-history", now);
+        }
+        let ctx = RowContext {
+            query: "clipboard history",
+            apps: &apps,
+            usage: &usage,
+            quicklinks: &qls,
+            snippets: &[],
+            favorites: &[],
+            clipboard_entries: &[],
+            clipboard_enabled: true,
+            clipboard_paused: false,
+            clipboard_background_available: true,
+            clipboard_retention_days: 7,
+            now: now + 10,
+            date: "2026-12-22",
+            engine_items: &[],
+            engine_pending: false,
+            engine_notice: None,
+            ai_pending: false,
+        };
+        let first = compute_rows(&ctx);
+        let second = compute_rows(&ctx);
+        assert_eq!(first, second);
+        let command_copy = row_copy(&first[0], &apps);
+        assert_eq!(command_copy.meta, Some("Command"));
+        assert_eq!(command_copy.action, Some(EnterAction::Open));
+        assert!(command_copy.accessible.contains("Enter: Open"));
+    }
+
+    #[test]
+    fn exact_user_alias_beats_long_app_and_stays_before_quicklink_truncation() {
+        let long_alias = "my-long-quicklink-alias-123456";
+        let apps = vec![app(long_alias, long_alias, "Application")];
+        let mut usage = UsageStore::default();
+        let now = 1_760_000_000u64;
+        for _ in 0..100 {
+            usage.record_success(&format!("{long_alias}.desktop"), now);
+        }
+        let favorites = vec![
+            FavoriteRef {
+                kind: "app".to_string(),
+                key: format!("{long_alias}.desktop"),
+            },
+            FavoriteRef {
+                kind: "quicklink".to_string(),
+                key: "https://example.com/long".to_string(),
+            },
+        ];
+        let mut qls: Vec<QuickLink> = (0..7)
+            .map(|index| QuickLink {
+                label: format!("{long_alias} extra {index}"),
+                url: format!("https://example.com/extra-{index}"),
+                alias: String::new(),
+            })
+            .collect();
+        // Put the exact alias last so truncation only preserves it if
+        // priority is applied before the quicklink row limit.
+        qls.push(QuickLink {
+            label: "Long alias link".to_string(),
+            url: "https://example.com/long".to_string(),
+            alias: long_alias.to_string(),
+        });
+        let snippets: Vec<crate::snippets::Snippet> = Vec::new();
+        let ctx = RowContext {
+            query: long_alias,
+            apps: &apps,
+            usage: &usage,
+            quicklinks: &qls,
+            snippets: &snippets,
+            favorites: &favorites,
+            clipboard_entries: &[],
+            clipboard_enabled: false,
+            clipboard_paused: false,
+            clipboard_background_available: true,
+            clipboard_retention_days: 7,
+            now: now + 10,
+            date: "2026-12-22",
+            engine_items: &[],
+            engine_pending: false,
+            engine_notice: None,
+            ai_pending: false,
+        };
+        let rows = compute_rows(&ctx);
+        assert_eq!(
+            rows[0],
+            RowKind::QuickLink(
+                "Long alias link".to_string(),
+                "https://example.com/long".to_string()
+            ),
+            "exact user alias must beat a favorite/frequent same-name app: {rows:?}"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(
+                    |row| matches!(row, RowKind::QuickLink(label, _) if label == "Long alias link")
+                )
+                .count(),
+            1,
+            "exact alias must not duplicate"
+        );
+    }
+
+    #[test]
+    fn user_alias_cb_sn_beats_same_name_apps_and_suppresses_builtin_commands() {
+        let apps = vec![app("CB", "CB", "Tool"), app("SN", "SN", "Tool")];
+        let mut usage = UsageStore::default();
+        let now = 1_760_000_000u64;
+        for _ in 0..100 {
+            usage.record_success("CB.desktop", now);
+            usage.record_success("SN.desktop", now);
+        }
+        let favorites = vec![
+            FavoriteRef {
+                kind: "app".to_string(),
+                key: "CB.desktop".to_string(),
+            },
+            FavoriteRef {
+                kind: "app".to_string(),
+                key: "SN.desktop".to_string(),
+            },
+        ];
+        let qls = vec![
+            QuickLink {
+                label: "CB Link".to_string(),
+                url: "https://example.com/cb".to_string(),
+                alias: "cb".to_string(),
+            },
+            QuickLink {
+                label: "SN Link".to_string(),
+                url: "https://example.com/sn".to_string(),
+                alias: "sn".to_string(),
+            },
+        ];
+        let snippets: Vec<crate::snippets::Snippet> = Vec::new();
+        for (query, expected_label, expected_url) in [
+            ("cb", "CB Link", "https://example.com/cb"),
+            ("CB", "CB Link", "https://example.com/cb"),
+            ("sn", "SN Link", "https://example.com/sn"),
+        ] {
+            let ctx = RowContext {
+                query,
+                apps: &apps,
+                usage: &usage,
+                quicklinks: &qls,
+                snippets: &snippets,
+                favorites: &favorites,
+                clipboard_entries: &[],
+                clipboard_enabled: false,
+                clipboard_paused: false,
+                clipboard_background_available: true,
+                clipboard_retention_days: 7,
+                now: now + 10,
+                date: "2026-12-22",
+                engine_items: &[],
+                engine_pending: false,
+                engine_notice: None,
+                ai_pending: false,
+            };
+            let rows = compute_rows(&ctx);
+            assert_eq!(
+                rows[0],
+                RowKind::QuickLink(expected_label.to_string(), expected_url.to_string()),
+                "{query}: {rows:?}"
+            );
+            assert!(
+                rows.iter()
+                    .all(|row| !matches!(row, RowKind::Command { .. })),
+                "{query}: {rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_cb_sn_unclaimed_beats_high_scoring_prefix_apps() {
+        let apps = vec![
+            app("CB Manager", "CB Manager", "CB clipboard tool"),
+            app("SN Manager", "SN Manager", "SN snippet tool"),
+        ];
+        let mut usage = UsageStore::default();
+        let now = 1_760_000_000u64;
+        for _ in 0..100 {
+            usage.record_success("CB Manager.desktop", now);
+            usage.record_success("SN Manager.desktop", now);
+        }
+        let favorites = vec![
+            FavoriteRef {
+                kind: "app".to_string(),
+                key: "CB Manager.desktop".to_string(),
+            },
+            FavoriteRef {
+                kind: "app".to_string(),
+                key: "SN Manager.desktop".to_string(),
+            },
+        ];
+        let qls = quicklinks();
+        let snippets: Vec<crate::snippets::Snippet> = Vec::new();
+        for (query, expected_id) in [
+            ("cb", "command:clipboard-history"),
+            ("sn", "command:snippets"),
+        ] {
+            let ctx = RowContext {
+                query,
+                apps: &apps,
+                usage: &usage,
+                quicklinks: &qls,
+                snippets: &snippets,
+                favorites: &favorites,
+                clipboard_entries: &[],
+                clipboard_enabled: false,
+                clipboard_paused: false,
+                clipboard_background_available: true,
+                clipboard_retention_days: 7,
+                now: now + 10,
+                date: "2026-12-22",
+                engine_items: &[],
+                engine_pending: false,
+                engine_notice: None,
+                ai_pending: false,
+            };
+            let (title, subtitle, prefix) = if query == "cb" {
+                (
+                    "Clipboard History",
+                    "Command · Search local clipboard history (cb or ~)",
+                    "~",
+                )
+            } else {
+                (
+                    "Snippets",
+                    "Command · Search and copy local snippets (sn or !)",
+                    "!",
+                )
+            };
+            let rows = compute_rows(&ctx);
+            assert_eq!(
+                rows[0],
+                RowKind::Command {
+                    id: expected_id.to_string(),
+                    title: title.to_string(),
+                    subtitle: subtitle.to_string(),
+                    prefix: prefix.to_string(),
+                },
+                "{query}: {rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clipboard_actions_include_management_and_retention_route() {
+        let clipboard_actions = context_actions(
+            &RowKind::Clipboard {
+                id: "c1".to_string(),
+                text: "note".to_string(),
+                pinned: false,
+                source: "x11".to_string(),
+            },
+            &[],
+            &[],
+        );
+        assert_eq!(
+            clipboard_actions.iter().map(|a| a.id).collect::<Vec<_>>(),
+            vec![
+                "copy",
+                "preview",
+                "pin_clipboard",
+                "delete_clipboard",
+                "clear_clipboard"
+            ]
+        );
+        let pinned_actions = context_actions(
+            &RowKind::Clipboard {
+                id: "c1".to_string(),
+                text: "note".to_string(),
+                pinned: true,
+                source: "x11".to_string(),
+            },
+            &[],
+            &[],
+        );
+        assert!(pinned_actions.iter().any(|a| a.id == "unpin_clipboard"));
+        assert!(pinned_actions.iter().any(|a| a.id == "clear_clipboard"));
+        let command_actions = context_actions(
+            &RowKind::Command {
+                id: "command:snippets".to_string(),
+                title: "Snippets".to_string(),
+                subtitle: "Command".to_string(),
+                prefix: "!".to_string(),
+            },
+            &[],
+            &[],
+        );
+        assert_eq!(
+            command_actions.iter().map(|a| a.id).collect::<Vec<_>>(),
+            vec!["open_command"]
+        );
+
+        // Configurable retention controls which unpinned clipboard rows show.
+        let entries = vec![
+            crate::clipboard::ClipboardEntry {
+                id: "c1".to_string(),
+                text: "fresh note".to_string(),
+                pinned: false,
+                created_at: 1_000,
+                source: "x11".to_string(),
+            },
+            crate::clipboard::ClipboardEntry {
+                id: "c2".to_string(),
+                text: "pinned note".to_string(),
+                pinned: true,
+                created_at: 1_000,
+                source: "x11".to_string(),
+            },
+        ];
+        let ctx = RowContext {
+            query: "~",
+            apps: &[],
+            usage: &UsageStore::default(),
+            quicklinks: &[],
+            snippets: &[],
+            favorites: &[],
+            clipboard_entries: &entries,
+            clipboard_enabled: true,
+            clipboard_paused: false,
+            clipboard_background_available: true,
+            clipboard_retention_days: 1,
+            now: 1_000 + 2 * 86_400 + 1,
+            date: "2026-12-22",
+            engine_items: &[],
+            engine_pending: false,
+            engine_notice: None,
+            ai_pending: false,
+        };
+        let rows = compute_rows(&ctx);
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(&rows[0], RowKind::Clipboard { id, pinned: true, .. } if id == "c2"));
     }
 }

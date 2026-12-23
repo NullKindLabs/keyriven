@@ -426,4 +426,138 @@ final class KeyrivenCoreTests: XCTestCase {
         XCTAssertTrue(try reloaded.clipboardList().entries.isEmpty)
     }
 
+    func testCommandsUsageRetentionAndClipboardManagementThroughBridge() throws {
+        let usage = temporaryUsagePath("commands-management")
+        defer { try? FileManager.default.removeItem(at: usage.deletingLastPathComponent()) }
+        let core = try KeyrivenCore(usagePath: usage.path)
+        try core.setCatalog([
+            CoreApp(id: "cbm", name: "CBM", subtitle: "Application", keywords: [], iconRef: "/Applications/CBM.app", launchTarget: "/Applications/CBM.app"),
+            CoreApp(id: "snap", name: "Snap", subtitle: "Application", keywords: [], iconRef: "/Applications/Snap.app", launchTarget: "/Applications/Snap.app"),
+        ])
+
+        var prefs = CorePersonalization(
+            snippets: [CoreSnippet(name: "sig", text: "Regards {date}")],
+            clipboardEnabled: true,
+            clipboardExclusions: ["password="],
+            clipboardRetentionDays: 1
+        )
+        _ = try core.setPersonalization(prefs)
+
+        let cb = try core.search(query: "cb", files: [], filesReady: true, now: 1_760_000_000)
+        let command = try XCTUnwrap(cb.results.first)
+        XCTAssertEqual(command.id, "command:clipboard-history")
+        XCTAssertEqual(command.resultKind, .command)
+        XCTAssertEqual(command.resultAction, .openCommand)
+        XCTAssertEqual(command.value, "~")
+        let sn = try core.search(query: "sn", files: [], filesReady: true, now: 1_760_000_000)
+        XCTAssertEqual(sn.results.first?.id, "command:snippets")
+        XCTAssertEqual(sn.results.first?.value, "!")
+        let existingSnippet = try core.search(
+            query: "!sig",
+            files: [],
+            filesReady: true,
+            now: 1_760_000_000,
+            date: "2026-12-22"
+        )
+        XCTAssertEqual(existingSnippet.results.first?.value, "Regards 2026-12-22")
+
+        // Queries starting with cb/sn remain normal app searches.
+        XCTAssertEqual(try core.search(query: "cbm", files: [], filesReady: true, now: 1_760_000_000).results.first?.id, "app:cbm")
+        XCTAssertTrue(try core.search(query: "cb report", files: [], filesReady: true, now: 1_760_000_000).results.allSatisfy { $0.resultKind != .command })
+        XCTAssertTrue(try core.search(query: "snap", files: [], filesReady: true, now: 1_760_000_000).results.allSatisfy { $0.resultKind != .command })
+
+        // User quicklink aliases win over command shortcuts.
+        prefs.quicklinks = [CoreQuicklink(label: "CB Link", url: "https://example.com/cb", alias: "cb")]
+        _ = try core.setPersonalization(prefs)
+        let claimed = try core.search(query: "cb", files: [], filesReady: true, now: 1_760_000_000)
+        XCTAssertEqual(claimed.results.first?.resultKind, .quicklink)
+        XCTAssertTrue(claimed.results.allSatisfy { $0.resultKind != .command })
+        prefs.quicklinks = []
+        _ = try core.setPersonalization(prefs)
+
+        // Command usage is recorded by result id, bounded, hashed-only and persistent.
+        let now = UInt64(Date().timeIntervalSince1970)
+        for _ in 0..<12 {
+            XCTAssertTrue(core.recordUse(for: command, now: now))
+        }
+        let boosted = try core.search(query: "cb", files: [], filesReady: true, now: now + 10)
+        XCTAssertGreaterThan(boosted.results.first?.score ?? 0, 300)
+        XCTAssertLessThanOrEqual(boosted.results.first?.score ?? 999, 350)
+        let rawUsage = try String(contentsOf: usage, encoding: .utf8)
+        XCTAssertFalse(rawUsage.contains("clipboard-history"))
+        XCTAssertFalse(rawUsage.contains("Regards"))
+        XCTAssertTrue(rawUsage.contains("entries"))
+        let reloaded = try KeyrivenCore(usagePath: usage.path)
+        try reloaded.setCatalog([
+            CoreApp(id: "cbm", name: "CBM", subtitle: "Application", keywords: [], iconRef: "/Applications/CBM.app", launchTarget: "/Applications/CBM.app"),
+        ])
+        let persistedCommand = try reloaded.search(query: "cb", files: [], filesReady: true, now: now + 10)
+        XCTAssertGreaterThan(persistedCommand.results.first?.score ?? 0, 300)
+
+        // Clipboard text never appears in ordinary search; command rows are static.
+        let unpinned = reloaded.clipboardRecord(text: "secret clipboard alpha", source: "macos", now: now)
+        XCTAssertTrue(unpinned.recorded)
+        let pinned = reloaded.clipboardRecord(text: "pinned keep note", source: "macos", now: now + 1)
+        XCTAssertTrue(pinned.recorded)
+        XCTAssertNotNil(pinned.id)
+        try reloaded.clipboardPin(id: try XCTUnwrap(pinned.id), pinned: true)
+        let plainSearch = try reloaded.search(query: "secret alpha", files: [], filesReady: true, now: now + 2)
+        XCTAssertTrue(plainSearch.results.allSatisfy { $0.resultKind != .clipboard })
+        XCTAssertFalse(plainSearch.results.contains { $0.value.contains("secret clipboard") || $0.title.contains("secret") })
+        let commandSearch = try reloaded.search(query: "clipboard", files: [], filesReady: true, now: now + 2)
+        XCTAssertTrue(commandSearch.results.allSatisfy { $0.resultKind != .clipboard })
+
+        // Configured 1-day retention hides expired unpinned rows; pinned survives.
+        let afterTwoDays = now + 2 * 86_400 + 5
+        let clipRows = try reloaded.search(query: "~", files: [], filesReady: true, now: afterTwoDays)
+        XCTAssertEqual(clipRows.results.count, 1)
+        let clipRow = try XCTUnwrap(clipRows.results.first)
+        XCTAssertEqual(clipRow.id, "clipboard:\(try XCTUnwrap(pinned.id))")
+        XCTAssertEqual(clipRow.pinned, true)
+        let list = try reloaded.clipboardList()
+        XCTAssertEqual(list.retentionDays, 1)
+        XCTAssertEqual(list.entries.count, 1)
+
+        let pinnedActions = reloaded.contextActions(for: clipRow, favorite: false)
+        XCTAssertTrue(pinnedActions.contains { $0.kind == "unpin_clipboard" })
+        XCTAssertTrue(pinnedActions.contains { $0.kind == "delete_clipboard" })
+        XCTAssertTrue(pinnedActions.contains { $0.kind == "clear_clipboard" })
+        XCTAssertFalse(pinnedActions.contains { $0.kind == "pin_clipboard" })
+
+        // Clear removes pinned entries too, persists across restart and keeps retention.
+        XCTAssertEqual(try reloaded.clipboardClear(), 1)
+        let afterClear = try KeyrivenCore(usagePath: usage.path)
+        XCTAssertEqual(try afterClear.personalization().clipboardRetentionDays, 1)
+        XCTAssertTrue(try afterClear.clipboardList().entries.isEmpty)
+
+        prefs.clipboardRetentionDays = 0
+        XCTAssertThrowsError(try reloaded.setPersonalization(prefs))
+        XCTAssertEqual(try reloaded.personalization().clipboardRetentionDays, 1)
+
+        // Shortening then extending retention prunes expired entries on disk
+        // using the stricter window; they cannot reappear after restart.
+        var retentionPrefs = try afterClear.personalization()
+        retentionPrefs.clipboardRetentionDays = 30
+        _ = try afterClear.setPersonalization(retentionPrefs)
+        let oldNow = now > 10 * 86_400 ? now - 10 * 86_400 : 0
+        XCTAssertTrue(
+            try afterClear.clipboardRecord(
+                text: "shortened old secret",
+                source: "macos",
+                now: oldNow
+            ).recorded
+        )
+        retentionPrefs.clipboardRetentionDays = 1
+        _ = try afterClear.setPersonalization(retentionPrefs)
+        retentionPrefs.clipboardRetentionDays = 30
+        _ = try afterClear.setPersonalization(retentionPrefs)
+        let clipboardPath = usage.deletingLastPathComponent()
+            .appendingPathComponent("clipboard-history.json")
+        let rawClipboard = try String(contentsOf: clipboardPath, encoding: .utf8)
+        XCTAssertFalse(rawClipboard.contains("shortened old secret"))
+        let restarted = try KeyrivenCore(usagePath: usage.path)
+        XCTAssertEqual(try restarted.personalization().clipboardRetentionDays, 30)
+        XCTAssertTrue(try restarted.clipboardList().entries.isEmpty)
+    }
+
 }

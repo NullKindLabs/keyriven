@@ -144,14 +144,18 @@ GSettings custom keybindings; using GSettings respects dconf policy/denial.
 | Ctrl+, | open Settings |
 | mouse click | activate that row |
 
-The **contextual action panel** never exposes destructive operations. Apps offer
-Open and Add/Remove Favorites; quicklinks offer Open link, Copy URL and
-Add/Remove Favorites; file results offer Open, Reveal in folder and Copy path;
-calculator results offer Copy result; AI answers offer Copy answer; snippets
-offer Copy snippet, Preview and Add/Remove Favorites; clipboard rows offer
-Copy item, Preview and Pin/Unpin. `>` command confirmations, MCP tools and
-`status` rows do not add quick actions; confirmations still require the existing
-explicit dialog.
+The **contextual action panel** keeps safe defaults and exposes explicit
+clipboard management only on clipboard-history rows. Apps offer Open and
+Add/Remove Favorites; quicklinks offer Open link, Copy URL and Add/Remove
+Favorites; file results offer Open, Reveal in folder and Copy path; calculator
+results offer Copy result; AI answers offer Copy answer; snippets offer Copy
+snippet, Preview and Add/Remove Favorites; built-in command rows offer Open;
+clipboard rows offer Copy item, Preview, Pin/Unpin, Delete item and **Clear
+history…**. Clearing opens a confirmation dialog and removes **all** saved
+entries, including pinned entries (pinned entries only survive automatic
+retention/eviction, not Clear). `>` command confirmations, MCP tools and
+`status` rows do not add quick actions; shell confirmations still require the
+existing explicit dialog.
 
 The launcher also hides when it loses focus (unless a dialog is open).
 
@@ -166,7 +170,9 @@ The launcher also hides when it loses focus (unless a dialog is open).
 | `@tool {"x":1}` | engine `search` (configured MCP tool). Forwarded unchanged. |
 | `? what is …` | BYOK AI — **only when Enter is pressed**, handled locally, never sent to the engine. |
 | `!sig` | local snippet (`!` lists snippets). Expands `{date}` locally and copies plain text on Enter; never forwarded to the engine. |
-| `~ note` | search opt-in local clipboard history (copy/pin/preview). Never forwarded to the engine. |
+| `~ note` | search opt-in local clipboard history (copy, preview, pin/unpin, delete, clear with confirmation). Never forwarded to the engine. |
+| `Clipboard History` / `cb` | explicit searchable launcher command; Enter switches to the `~` clipboard-history search mode (no clipboard text is returned in ordinary search). |
+| `Snippets` / `sn` | explicit searchable launcher command; Enter switches to the `!` snippet search mode. |
 
 While typing, `?` queries show only a hint row. No network and no command
 execution happen while typing anywhere in the launcher. Engine searches
@@ -212,11 +218,33 @@ Apps are discovered once at startup via `gio::AppInfo::all()` (filtered by
 from the `.desktop` file. Matching is a case-insensitive subsequence
 fuzzy score with prefix/exact/word-boundary/consecutive bonuses, weighted
 by field (name > generic name > keywords > comment/exec > categories),
-plus a small boost from persisted launch counts. An empty query shows
-most-used apps first, then quicklinks. Launching looks the `AppInfo` up
-by desktop id and launches it directly (no shell). Only app ids and
-counts are persisted (`$XDG_STATE_HOME/keyriven/usage.json`, bounded) —
-never queries.
+plus a modest bounded usage/favorite boost. Exact user quicklink aliases
+(and exact app names) win over built-in command shortcuts. An empty query
+shows favorite/most-used apps first, then quicklinks. Launching looks the
+`AppInfo` up by desktop id and launches it directly (no shell).
+
+### Explicit launcher commands and local usage ranking
+
+Built-in commands are static, searchable rows: **Clipboard History**
+(`cb` or `~`; switches to clipboard-history search) and **Snippets** (`sn`
+or `!`; switches to snippet search). `cb`/`sn` shortcuts apply only when the
+whole trimmed query equals that token and are suppressed when a user quicklink
+alias or exact app name claims it. Exact user quicklink aliases are an
+explicit top priority tier before truncation; an unclaimed built-in `cb`/`sn`
+outranks normal app matches. Queries that merely start with `cb`/`sn` or
+include extra words (for example `cbm`, `cb report`, `snap`, `sn some`) remain
+ordinary app searches; command rows never contain clipboard or snippet
+content.
+
+Usage for **apps and built-in commands** is stored locally in
+`$XDG_STATE_HOME/keyriven/usage.json`, backward compatible with the existing
+`{"counts":{...}}` file (new writes add `last_used` timestamps). Only successful
+app launches and command openings are recorded; identifiers are app desktop ids
+or static command ids (`command:clipboard-history`, `command:snippets`), never
+queries, clipboard text, snippet text or AI prompts. The deterministic bonus is
+modest and bounded to 50: `min(uses, 10) * 4` plus recency buckets (≤1 h +10,
+≤1 day +7, ≤7 days +4, ≤30 days +1). Text relevance remains primary, ties break
+by name/title then id, and the store is capped at 512 entries.
 
 ## Settings & themes
 
@@ -236,6 +264,7 @@ favorite=quicklink | https://github.com
 clipboard_history_enabled=false # opt-in local text-only clipboard history
 clipboard_history_paused=false  # pause capture while keeping history searchable
 clipboard_exclude=password=      # one case-insensitive substring per line (max 32)
+clipboard_retention_days=7       # unpinned retention, 1..365 days (default 7)
 welcome_done=false         # first-launch welcome dismissed
 first_launch_complete=false # automatic first-launch setup attempted
 shortcut_enabled=true      # GNOME toggle shortcut managed by Keyriven
@@ -264,11 +293,17 @@ autostart_enabled=true     # XDG login autostart entry enabled
   settings (`Save` applies them). Clipboard history is off by default. When
   enabled it stores local text only under
   `$XDG_STATE_HOME/keyriven/clipboard-history.json` (mode 0600), bounded to 100
-  entries, 64 KiB per entry, 1 MiB total, and 7-day retention for unpinned entries;
-  pinned entries (max 50, bounded by total size) survive automatic eviction. The
-  clipboard manager in Settings supports search, copy, pin/unpin, delete, clear
-  (with confirmation), capture current clipboard, pause, and exclusions. No
-  networking or telemetry is involved.
+  entries, 64 KiB per entry, 1 MiB total, and configurable retention for unpinned
+  entries (`clipboard_retention_days`, 1–365 days, default 7; old files without
+  the key keep 7). Expired unpinned entries are pruned and persisted on startup,
+  history access and retention changes (using the stricter old/new window, even
+  while capture is paused) and write errors are surfaced; pinned entries (max
+  50, bounded by total size) survive automatic retention/eviction but **Clear
+  history** removes all entries including pinned ones. Settings and the
+  clipboard-row contextual actions
+  support search, copy, pin/unpin, delete, clear (with confirmation), capture
+  current clipboard, pause, and exclusions. No networking or telemetry is
+  involved.
 - On GNOME Wayland background clipboard monitoring is unavailable by design;
   Keyriven does **not** try to bypass compositor permissions. Instead Settings
   shows the limitation and offers **Capture current clipboard** while Keyriven is
@@ -321,10 +356,12 @@ autostart_enabled=true     # XDG login autostart entry enabled
 No telemetry, no query logging, and no clipboard networking. Persisted data:
 settings (theme, AI endpoint/model, quicklinks/aliases, snippets, favorites,
 first-launch/shortcut/autostart state, clipboard preferences/exclusions), per-app
-launch counts (app ids only), and — only when opted in — local clipboard history
-text in a private (`0600`) state file. AI questions remain unpersisted; secrets
-exist only in the environment of the running process. Clipboard history is local
-plaintext on disk; clear it or pause capture when handling secrets. Linux
+launch/command usage counts and timestamps (app desktop ids and static command
+ids only; never queries, clipboard text or snippet text), and — only when opted
+in — local clipboard history text in a private (`0600`) state file. AI
+questions remain unpersisted; secrets exist only in the environment of the
+running process. Clipboard history is local plaintext on disk; clear it or
+pause capture when handling secrets. Clear removes pinned entries too. Linux
 sensitive-clipboard hints are best-effort (Wayland background capture is not
 attempted; X11 hints vary by toolkit).
 
@@ -356,9 +393,13 @@ canonical entry), plus fake-gsettings tests for `setup-shortcut.sh`
 (dry-run, fallback, idempotency, all-taken refusal, explicit conflict refusal,
 remove, denial, foreign/inactive/malformed canonical protection, existing
 Ctrl+Space warning, moved Keyriven adoption beside foreign canonical),
-presentation tests for favorites/quicklink aliases, snippets (`{date}` preview
-and copy), contextual actions (files open/reveal/copy path, calculator/AI copy,
-no destructive actions), settings validation/persistence for aliases, snippets,
+presentation tests for explicit commands/aliases (`cb`/`sn` exact-only, user
+alias precedence, normal `cb*`/`sn*` app searches, command usage boost/restart),
+clipboard management actions/retention/clear-including-pinned, favorites/quicklink
+aliases, snippets (`{date}` preview
+and copy), contextual actions (files open/reveal/copy path, calculator/AI copy, command
+open, clipboard Pin/Unpin/Delete/Clear only on clipboard rows; shell/MCP rows
+never expose destructive actions), settings validation/persistence for aliases, snippets,
 favorites and clipboard exclusions, clipboard opt-in/pause/retention/size/pin
 bounds and private-file persistence; deadline alignment (search/run desktop deadlines exceed the engine's
 clamped maxima from `config.rs`; run-timeout feedback warns the operation

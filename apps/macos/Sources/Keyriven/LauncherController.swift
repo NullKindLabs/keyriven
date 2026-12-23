@@ -469,8 +469,99 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
             previewText(result.value, title: result.title)
         case "add_favorite", "remove_favorite":
             toggleFavorite(result)
+        case "open_command":
+            openCommand(result)
+        case "pin_clipboard", "unpin_clipboard":
+            guard let id = clipboardEntryID(result) else { return }
+            do {
+                try core.clipboardPin(id: id, pinned: action.kind == "pin_clipboard")
+                refreshForCurrentQuery(preservingSelection: true)
+                if window.isVisible {
+                    window.makeFirstResponder(searchField)
+                }
+                announceContextMessage(
+                    action.kind == "pin_clipboard" ? "Pinned clipboard entry" : "Unpinned clipboard entry"
+                )
+            } catch {
+                announceContextMessage("Clipboard entry could not be updated")
+            }
+        case "delete_clipboard":
+            guard let id = clipboardEntryID(result) else { return }
+            do {
+                _ = try core.clipboardDelete(id: id)
+                refreshForCurrentQuery(preservingSelection: false)
+                if window.isVisible {
+                    window.makeFirstResponder(searchField)
+                }
+                announceContextMessage("Deleted clipboard entry")
+            } catch {
+                announceContextMessage("Clipboard entry could not be deleted")
+            }
+        case "clear_clipboard":
+            confirmClearClipboardHistory()
         default:
             break
+        }
+    }
+
+    private func clipboardEntryID(_ result: CoreResult) -> String? {
+        let prefix = "clipboard:"
+        guard result.id.hasPrefix(prefix) else { return nil }
+        return String(result.id.dropFirst(prefix.count))
+    }
+
+    private func announceContextMessage(_ text: String) {
+        NSAccessibility.post(
+            element: searchField,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: text,
+                .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+            ]
+        )
+    }
+
+    private func openCommand(_ result: CoreResult) {
+        guard result.resultKind == .command, !result.value.isEmpty else { return }
+        closeActionPanel(refocus: false)
+        suppressTextChanges = true
+        searchField.stringValue = result.value
+        suppressTextChanges = false
+        refreshForCurrentQuery(preservingSelection: false)
+        core.recordUse(for: result)
+        window.makeFirstResponder(searchField)
+        if let editor = searchField.currentEditor() as? NSTextView {
+            editor.selectedRange = NSRange(location: (editor.string as NSString).length, length: 0)
+        }
+        announceContextMessage("Opened \(result.title)")
+    }
+
+    private func confirmClearClipboardHistory() {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Clear clipboard history?"
+        alert.informativeText =
+            "This removes all saved clipboard entries, including pinned ones, from this Mac. This cannot be undone."
+        alert.addButton(withTitle: "Clear")
+        alert.addButton(withTitle: "Cancel")
+        alertActive = true
+        defer {
+            alertActive = false
+            if window.isVisible {
+                NSApp.activate(ignoringOtherApps: true)
+                window.makeKeyAndOrderFront(nil)
+                window.makeFirstResponder(searchField)
+            }
+        }
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        do {
+            let cleared = try core.clipboardClear()
+            refreshForCurrentQuery(preservingSelection: false)
+            announceContextMessage(
+                cleared == 0 ? "Clipboard history was already empty" : "Cleared clipboard history"
+            )
+        } catch {
+            announceContextMessage("Clipboard history could not be cleared")
         }
     }
 
@@ -1098,6 +1189,8 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
                     add("↵", "Open file")
                 case .openUrl:
                     add("↵", "Open link")
+                case .openCommand:
+                    add("↵", "Open command")
                 case .askAi:
                     add("↵", "Ask AI")
                 case .copy:
@@ -1174,6 +1267,8 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
             } else {
                 presentOpenFailure(for: result)
             }
+        case .openCommand:
+            openCommand(result)
         case .askAi:
             submitAi(question: result.value)
         case .copy:

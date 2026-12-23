@@ -21,6 +21,13 @@ pub const MAX_SNIPPET_TEMPLATE_BYTES: usize = 16_384;
 pub const MAX_SNIPPET_RENDERED_BYTES: usize = 16_384;
 pub const MAX_EXCLUSIONS: usize = 32;
 pub const MAX_EXCLUSION_BYTES: usize = 256;
+pub const DEFAULT_CLIPBOARD_RETENTION_DAYS: u32 = 7;
+pub const MIN_CLIPBOARD_RETENTION_DAYS: u32 = 1;
+pub const MAX_CLIPBOARD_RETENTION_DAYS: u32 = 365;
+
+pub fn default_clipboard_retention_days() -> u32 {
+    DEFAULT_CLIPBOARD_RETENTION_DAYS
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -45,7 +52,7 @@ pub struct Favorite {
     pub key: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Personalization {
     #[serde(default)]
@@ -60,6 +67,22 @@ pub struct Personalization {
     pub clipboard_paused: bool,
     #[serde(default)]
     pub clipboard_exclusions: Vec<String>,
+    #[serde(default = "default_clipboard_retention_days")]
+    pub clipboard_retention_days: u32,
+}
+
+impl Default for Personalization {
+    fn default() -> Self {
+        Self {
+            favorites: Vec::new(),
+            quicklinks: Vec::new(),
+            snippets: Vec::new(),
+            clipboard_enabled: false,
+            clipboard_paused: false,
+            clipboard_exclusions: Vec::new(),
+            clipboard_retention_days: DEFAULT_CLIPBOARD_RETENTION_DAYS,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -286,6 +309,13 @@ fn sanitize_for_load(data: Personalization) -> Personalization {
         }
     }
 
+    let clipboard_retention_days = if data.clipboard_retention_days == 0 {
+        DEFAULT_CLIPBOARD_RETENTION_DAYS
+    } else {
+        data.clipboard_retention_days
+            .clamp(MIN_CLIPBOARD_RETENTION_DAYS, MAX_CLIPBOARD_RETENTION_DAYS)
+    };
+
     Personalization {
         favorites,
         quicklinks,
@@ -293,6 +323,7 @@ fn sanitize_for_load(data: Personalization) -> Personalization {
         clipboard_enabled: data.clipboard_enabled,
         clipboard_paused: data.clipboard_paused,
         clipboard_exclusions: exclusions,
+        clipboard_retention_days,
     }
 }
 
@@ -311,6 +342,13 @@ pub fn validate_personalization(data: Personalization) -> Result<Personalization
     if data.clipboard_exclusions.len() > MAX_EXCLUSIONS {
         return Err(format!(
             "at most {MAX_EXCLUSIONS} clipboard exclusions are supported"
+        ));
+    }
+    if !(MIN_CLIPBOARD_RETENTION_DAYS..=MAX_CLIPBOARD_RETENTION_DAYS)
+        .contains(&data.clipboard_retention_days)
+    {
+        return Err(format!(
+            "clipboard retention must be {MIN_CLIPBOARD_RETENTION_DAYS}-{MAX_CLIPBOARD_RETENTION_DAYS} days"
         ));
     }
 
@@ -383,6 +421,7 @@ pub fn validate_personalization(data: Personalization) -> Result<Personalization
         clipboard_enabled: data.clipboard_enabled,
         clipboard_paused: data.clipboard_paused,
         clipboard_exclusions: exclusions,
+        clipboard_retention_days: data.clipboard_retention_days,
     })
 }
 
@@ -596,6 +635,7 @@ mod tests {
             clipboard_enabled: true,
             clipboard_paused: false,
             clipboard_exclusions: vec!["secret-marker".to_string()],
+            clipboard_retention_days: 30,
         })
         .unwrap();
         save_personalization(Some(&usage), &data).unwrap();
@@ -677,5 +717,50 @@ mod tests {
         assert_eq!(utc_date_from_epoch(1_760_000_000), "2025-10-09");
         assert_eq!(utc_date_from_epoch(1_798_000_000), "2026-12-23");
         assert_eq!(snippet_preview("  a\n b  ", 100), "a b");
+    }
+    #[test]
+    fn clipboard_retention_defaults_loads_old_files_validates_and_persists() {
+        let usage = temp_usage("retention");
+        let path = usage.with_file_name("personalization.json");
+        // Old alpha.8 file shape has no clipboardRetentionDays field.
+        std::fs::write(
+            &path,
+            br#"{"version":1,"favorites":[],"quicklinks":[],"snippets":[],"clipboardEnabled":true,"clipboardPaused":false,"clipboardExclusions":[]}"#,
+        )
+        .unwrap();
+        let (old, diag) = load_personalization(Some(&usage));
+        assert!(diag.is_none());
+        assert_eq!(
+            old.clipboard_retention_days,
+            DEFAULT_CLIPBOARD_RETENTION_DAYS
+        );
+
+        assert_eq!(Personalization::default().clipboard_retention_days, 7);
+        for invalid in [0u32, 366, 10_000] {
+            let data = Personalization {
+                clipboard_retention_days: invalid,
+                ..Personalization::default()
+            };
+            assert!(validate_personalization(data).is_err(), "{invalid}");
+        }
+        let configured = Personalization {
+            clipboard_retention_days: 30,
+            ..Personalization::default()
+        };
+        let validated = validate_personalization(configured).unwrap();
+        assert_eq!(validated.clipboard_retention_days, 30);
+        save_personalization(Some(&usage), &validated).unwrap();
+        let (loaded, diag) = load_personalization(Some(&usage));
+        assert!(diag.is_none());
+        assert_eq!(loaded.clipboard_retention_days, 30);
+
+        // Out-of-range persisted values are sanitized on load.
+        std::fs::write(&path, br#"{"version":1,"clipboardRetentionDays":0}"#).unwrap();
+        let (clamped, _) = load_personalization(Some(&usage));
+        assert_eq!(
+            clamped.clipboard_retention_days,
+            DEFAULT_CLIPBOARD_RETENTION_DAYS
+        );
+        std::fs::remove_dir_all(usage.parent().unwrap()).unwrap();
     }
 }

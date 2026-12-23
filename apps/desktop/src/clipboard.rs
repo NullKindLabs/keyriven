@@ -6,6 +6,9 @@
 //! available, so Keyriven only captures explicitly while focused (Settings →
 //! Capture current clipboard) and says so in the UI and docs.
 
+use crate::settings::{
+    DEFAULT_CLIPBOARD_RETENTION_DAYS, MAX_CLIPBOARD_RETENTION_DAYS, MIN_CLIPBOARD_RETENTION_DAYS,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -14,7 +17,7 @@ pub const MAX_CLIPBOARD_ENTRIES: usize = 100;
 pub const MAX_PINNED_ENTRIES: usize = 50;
 pub const MAX_CLIPBOARD_ITEM_BYTES: usize = 64 * 1024;
 pub const MAX_CLIPBOARD_TOTAL_BYTES: usize = 1024 * 1024;
-pub const CLIPBOARD_RETENTION_SECS: u64 = 7 * 86_400;
+pub const CLIPBOARD_RETENTION_SECS: u64 = DEFAULT_CLIPBOARD_RETENTION_DAYS as u64 * 86_400;
 const MAX_SOURCE_BYTES: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -109,17 +112,19 @@ pub fn visible_entries<'a>(
     entries: &'a [ClipboardEntry],
     query: &str,
     now: u64,
+    retention_days: u32,
 ) -> Vec<&'a ClipboardEntry> {
     let now = if now == 0 { now_epoch_secs() } else { now };
+    let retention_secs =
+        u64::from(retention_days.clamp(MIN_CLIPBOARD_RETENTION_DAYS, MAX_CLIPBOARD_RETENTION_DAYS))
+            * 86_400;
     let terms: Vec<String> = query
         .split_whitespace()
         .map(|term| term.to_lowercase())
         .collect();
     let mut visible: Vec<&ClipboardEntry> = entries
         .iter()
-        .filter(|entry| {
-            entry.pinned || now.saturating_sub(entry.created_at) < CLIPBOARD_RETENTION_SECS
-        })
+        .filter(|entry| entry.pinned || now.saturating_sub(entry.created_at) < retention_secs)
         .filter(|entry| {
             if terms.is_empty() {
                 return true;
@@ -259,11 +264,13 @@ impl ClipboardStore {
             })
     }
 
-    fn remove_expired(&mut self, now: u64) -> bool {
+    fn remove_expired(&mut self, now: u64, retention_days: u32) -> bool {
+        let retention_secs = u64::from(
+            retention_days.clamp(MIN_CLIPBOARD_RETENTION_DAYS, MAX_CLIPBOARD_RETENTION_DAYS),
+        ) * 86_400;
         let before = self.entries.len();
-        self.entries.retain(|entry| {
-            entry.pinned || now.saturating_sub(entry.created_at) < CLIPBOARD_RETENTION_SECS
-        });
+        self.entries
+            .retain(|entry| entry.pinned || now.saturating_sub(entry.created_at) < retention_secs);
         before != self.entries.len()
     }
 
@@ -302,6 +309,7 @@ impl ClipboardStore {
         paused: bool,
         exclusions: &[String],
         now: u64,
+        retention_days: u32,
     ) -> RecordOutcome {
         if sensitive {
             return RecordOutcome::skipped("platform-sensitive");
@@ -327,7 +335,7 @@ impl ClipboardStore {
         }
         let now = if now == 0 { now_epoch_secs() } else { now };
         let source = sanitize_source(source);
-        if self.remove_expired(now) {
+        if self.remove_expired(now, retention_days) {
             self.dirty = true;
         }
         if let Some(existing) = self.entries.iter_mut().find(|entry| entry.text == text) {
@@ -373,9 +381,15 @@ impl ClipboardStore {
         }
     }
 
-    pub fn set_pinned(&mut self, id: &str, pinned: bool, now: u64) -> Result<(), String> {
+    pub fn set_pinned(
+        &mut self,
+        id: &str,
+        pinned: bool,
+        now: u64,
+        retention_days: u32,
+    ) -> Result<(), String> {
         let now = if now == 0 { now_epoch_secs() } else { now };
-        if self.remove_expired(now) {
+        if self.remove_expired(now, retention_days) {
             self.dirty = true;
         }
         let Some(index) = self.entries.iter().position(|entry| entry.id == id) else {
@@ -421,22 +435,43 @@ impl ClipboardStore {
         Ok(removed)
     }
 
-    pub fn prune(&mut self, now: u64) -> Result<usize, String> {
+    pub fn prune(&mut self, now: u64, retention_days: u32) -> Result<usize, String> {
         let now = if now == 0 { now_epoch_secs() } else { now };
         let before = self.entries.len();
-        let expired = self.remove_expired(now);
+        let expired = self.remove_expired(now, retention_days);
         let before_limits = self.entries.len();
         self.enforce_limits();
         let evicted = before_limits != self.entries.len();
         if expired || evicted {
             self.dirty = true;
+        }
+        // Retry a save left dirty by an earlier failed write even when this
+        // call removed nothing new; surface the error again if it still fails.
+        if self.dirty {
             self.save()?;
         }
         Ok(before.saturating_sub(self.entries.len()))
     }
 
-    pub fn visible_entries(&self, query: &str, now: u64) -> Vec<&ClipboardEntry> {
-        visible_entries(&self.entries, query, now)
+    /// Changing retention uses the stricter of the previous and new windows
+    /// so entries that expired under either period can never resurface if the
+    /// user later increases retention.
+    pub fn prune_for_retention_change(
+        &mut self,
+        previous_days: u32,
+        new_days: u32,
+        now: u64,
+    ) -> Result<usize, String> {
+        self.prune(now, previous_days.min(new_days))
+    }
+
+    pub fn visible_entries(
+        &self,
+        query: &str,
+        now: u64,
+        retention_days: u32,
+    ) -> Vec<&ClipboardEntry> {
+        visible_entries(&self.entries, query, now, retention_days)
     }
 
     pub fn save(&mut self) -> Result<(), String> {
@@ -496,6 +531,8 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    const RETENTION: u32 = DEFAULT_CLIPBOARD_RETENTION_DAYS;
+
     fn temp_path(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "keyriven-desktop-clipboard-{}-{}-{}",
@@ -513,19 +550,19 @@ mod tests {
         assert!(diag.is_none());
         assert_eq!(
             store
-                .record("hello", "x11", false, false, false, &[], 100)
+                .record("hello", "x11", false, false, false, &[], 100, RETENTION)
                 .reason,
             Some("disabled")
         );
         assert_eq!(
             store
-                .record("hello", "x11", false, true, true, &[], 100)
+                .record("hello", "x11", false, true, true, &[], 100, RETENTION)
                 .reason,
             Some("paused")
         );
         assert_eq!(
             store
-                .record("hello", "x11", true, true, false, &[], 100)
+                .record("hello", "x11", true, true, false, &[], 100, RETENTION)
                 .reason,
             Some("platform-sensitive")
         );
@@ -538,7 +575,8 @@ mod tests {
                     true,
                     false,
                     &["password=".to_string()],
-                    100
+                    100,
+                    RETENTION
                 )
                 .reason,
             Some("excluded")
@@ -569,16 +607,28 @@ mod tests {
                 false,
                 &[],
                 1_760_000_000 + index as u64,
+                RETENTION,
             );
             assert!(outcome.recorded);
         }
         assert_eq!(store.len(), MAX_CLIPBOARD_ENTRIES);
         assert!(store.total_bytes() <= MAX_CLIPBOARD_TOTAL_BYTES);
         let id = store
-            .record("pin-this", "x11", false, true, false, &[], 1_760_000_900)
+            .record(
+                "pin-this",
+                "x11",
+                false,
+                true,
+                false,
+                &[],
+                1_760_000_900,
+                RETENTION,
+            )
             .id
             .unwrap();
-        store.set_pinned(&id, true, 1_760_000_900).unwrap();
+        store
+            .set_pinned(&id, true, 1_760_000_900, RETENTION)
+            .unwrap();
         for index in 0..20 {
             store.record(
                 &format!("later-{index}"),
@@ -588,19 +638,20 @@ mod tests {
                 false,
                 &[],
                 1_760_001_000 + index as u64,
+                RETENTION,
             );
         }
         assert!(store
-            .visible_entries("", 1_760_002_000)
+            .visible_entries("", 1_760_002_000, RETENTION)
             .iter()
             .any(|entry| entry.id == id));
 
         // Retention hides expired unpinned entries but keeps pinned ones.
         let later = 1_760_002_000 + CLIPBOARD_RETENTION_SECS + 1;
-        let visible = store.visible_entries("", later);
+        let visible = store.visible_entries("", later, RETENTION);
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].id, id);
-        assert!(store.prune(later).unwrap() >= 1);
+        assert!(store.prune(later, RETENTION).unwrap() >= 1);
         assert_eq!(store.len(), 1);
 
         let (reloaded, diag) = ClipboardStore::load(path.clone());
@@ -617,14 +668,24 @@ mod tests {
                     true,
                     false,
                     &[],
-                    1_760_000_000
+                    1_760_000_000,
+                    RETENTION
                 )
                 .reason,
             Some("too_large")
         );
         assert_eq!(
             store
-                .record("a\0b", "x11", false, true, false, &[], 1_760_000_000)
+                .record(
+                    "a\0b",
+                    "x11",
+                    false,
+                    true,
+                    false,
+                    &[],
+                    1_760_000_000,
+                    RETENTION
+                )
                 .reason,
             Some("not_text")
         );
@@ -642,6 +703,107 @@ mod tests {
         let (fresh, diag) = ClipboardStore::load(path.clone());
         assert!(diag.is_some());
         assert!(fresh.is_empty());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn retention_change_prunes_strictly_persists_and_retries_failed_save() {
+        let path = temp_path("retention-change");
+        let (mut store, _) = ClipboardStore::load(path.clone());
+        let old = store
+            .record(
+                "old unpinned secret",
+                "x11",
+                false,
+                true,
+                false,
+                &[],
+                1_000,
+                30,
+            )
+            .id
+            .unwrap();
+        let pinned = store
+            .record("pinned keep", "x11", false, true, false, &[], 1_000, 30)
+            .id
+            .unwrap();
+        store.set_pinned(&pinned, true, 1_000, 30).unwrap();
+
+        // Shortening 30 -> 1 day uses the stricter window and persists.
+        let ten_days = 1_000 + 10 * 86_400 + 1;
+        assert_eq!(
+            store.prune_for_retention_change(30, 1, ten_days).unwrap(),
+            1
+        );
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("old unpinned secret"));
+        assert!(raw.contains("pinned keep"));
+        assert!(store
+            .visible_entries("", ten_days, 30)
+            .iter()
+            .all(|entry| entry.id != old));
+
+        // Extending 1 -> 30 days must not resurrect it, even after reload
+        // with no new captures.
+        assert_eq!(
+            store.prune_for_retention_change(1, 30, ten_days).unwrap(),
+            0
+        );
+        let (reloaded, diag) = ClipboardStore::load(path.clone());
+        assert!(diag.is_none());
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded.visible_entries("", ten_days, 30)[0].id, pinned);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("old unpinned secret"));
+
+        // Failed prune saves keep dirty state and retry even when nothing new
+        // is removed; the error is surfaced on both attempts.
+        store.clear().unwrap();
+        store
+            .record("retry secret", "x11", false, true, false, &[], ten_days, 30)
+            .id
+            .unwrap();
+        let dir = path.parent().unwrap().to_path_buf();
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, b"blocked").unwrap();
+        let later = ten_days + 31 * 86_400 + 1;
+        assert!(store.prune(later, 30).is_err());
+        assert!(store.is_empty());
+        assert!(store.prune(later, 30).is_err());
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(store.prune(later, 30).unwrap(), 0);
+        let (empty, diag) = ClipboardStore::load(path.clone());
+        assert!(diag.is_none());
+        assert!(empty.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn configurable_retention_and_clear_including_pinned_persist() {
+        let path = temp_path("configurable");
+        let (mut store, _) = ClipboardStore::load(path.clone());
+        let old = store
+            .record("old", "x11", false, true, false, &[], 1_000, RETENTION)
+            .id
+            .unwrap();
+        let pinned = store
+            .record("pinned", "x11", false, true, false, &[], 1_000, RETENTION)
+            .id
+            .unwrap();
+        store.set_pinned(&pinned, true, 1_000, RETENTION).unwrap();
+        let two_days = 1_000 + 2 * 86_400 + 1;
+        let one_day = store.visible_entries("", two_days, 1);
+        assert_eq!(one_day.len(), 1);
+        assert_eq!(one_day[0].id, pinned);
+        assert!(one_day.iter().all(|entry| entry.id != old));
+        assert_eq!(store.visible_entries("", two_days, 30).len(), 2);
+
+        // Clearing removes pinned entries too and persists across reload.
+        assert_eq!(store.clear().unwrap(), 2);
+        let (reloaded, diag) = ClipboardStore::load(path.clone());
+        assert!(diag.is_none());
+        assert!(reloaded.is_empty());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }
