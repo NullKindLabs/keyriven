@@ -162,7 +162,7 @@ pub unsafe extern "C" fn keyriven_core_search(
         // SAFETY: non-null core from `keyriven_core_new`; access is serialized by
         // the session mutex.
         let core = unsafe { &*core };
-        let session = lock_session(core);
+        let mut session = lock_session(core);
         to_owned_c_string(session.search_json(&json))
     }));
     outcome.unwrap_or_else(|_| to_owned_c_string(ERROR_JSON.to_string()))
@@ -500,8 +500,9 @@ pub unsafe extern "C" fn keyriven_core_favorite_toggle(
 }
 
 /// Safe contextual action metadata for one result. Request JSON:
-/// `{"kind":"file","action":"open_file","favorite":false}`. Returns
-/// `{"ok":true,"actions":[{"id","label","kind"}]}` with no destructive actions.
+/// `{"kind":"clipboard","action":"copy","favorite":false,"pinned":false}`.
+/// Returns `{"ok":true,"actions":[{"id","label","kind"}]}`. Clipboard rows
+/// include explicit management actions; native clients confirm Clear history.
 /// Release with `keyriven_core_string_free`.
 ///
 /// # Safety
@@ -525,9 +526,13 @@ pub unsafe extern "C" fn keyriven_core_context_actions(request_json: *const c_ch
             .get("favorite")
             .and_then(|value| value.as_bool())
             .unwrap_or(false);
+        let pinned = parsed
+            .get("pinned")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
         Ok(serde_json::json!({
             "ok": true,
-            "actions": crate::ports::actions::context_actions(kind, action, favorite),
+            "actions": crate::ports::actions::context_actions(kind, action, favorite, pinned),
         }))
     }));
     ok_or_error_json(outcome.unwrap_or_else(|_| Err("Context actions unavailable".to_string())))

@@ -227,7 +227,9 @@ Single-character file queries are intentionally skipped (native returns
 | `>`, `@` | Non-actionable hint rows; nothing is executed or sent. Shell execution is disabled by policy; MCP tool calls are not wired in the native ports. |
 | `? question` | Optional BYOK AI. Typing shows only an **Ask AI** submit row; **only pressing Enter** (or clicking the row) sends the request to the configured OpenAI-compatible provider, never to the engine or local file search. Bare `?` shows a hint. |
 | `!name` | Local snippet (plain text; `{date}` expands to today's local `YYYY-MM-DD`). `!` lists snippets; Enter copies the expanded text. Never leaves the machine. |
-| `~ query` | Search opt-in local text-only clipboard history. Enter copies; `Tab` opens Copy/Preview actions. Never leaves the machine. |
+| `~ query` | Search opt-in local text-only clipboard history. Enter copies; `Tab` opens management actions. Never leaves the machine. |
+| `Clipboard History` / `cb` | Explicit searchable launcher command; Enter opens `~` search mode. `cb` applies only as the exact trimmed query and is suppressed if a user quicklink alias or exact app name claims it; prefixes like `cbm`/`cb report` remain normal app searches. |
+| `Snippets` / `sn` | Explicit searchable launcher command; Enter opens `!` snippet mode. `sn` is exact-only and respects user aliases/app names; `snap`/`sn ...` stay normal app searches. |
 
 ### Contextual actions, favorites/aliases, snippets and clipboard history (both ports)
 
@@ -235,35 +237,56 @@ Single-character file queries are intentionally skipped (native returns
   open an accessible action panel over the palette. Up/Down (and Tab/Shift-Tab)
   move between actions, Enter runs the selected action, Esc/Tab closes, and
   typing closes the panel and continues in the search field. **Enter remains
-  the row's default action.** Actions are non-destructive: files expose Open,
+  the row's default action.** Actions are non-destructive except explicit
+  clipboard management on clipboard rows: files expose Open,
   Reveal (Finder/Explorer) and Copy path; calculator exposes Copy result; AI
   answers and snippets expose Copy (snippets also Preview and favorite toggle);
   apps expose Open and Add/Remove Favorites; quicklinks expose Open link, Copy
-  URL and Add/Remove Favorites; clipboard rows expose Copy/Preview; shell `>`
-  and MCP `@` hints remain non-actionable. Footer hints advertise `Tab Actions`
-  when actions exist.
+  URL and Add/Remove Favorites; built-in command rows expose Open; clipboard
+  rows expose Copy item, Preview, Pin/Unpin, Delete item and **Clear history…**
+  (native confirmation explicitly states that Clear removes all saved entries,
+  including pinned ones). Shell `>` and MCP `@` hints remain non-actionable.
+  Footer hints advertise `Tab Actions` when actions exist.
 - **Local favorites, quicklinks and aliases**: `personalization.json` sits
-  beside `usage.json` in the app data directory (never uploaded). Favorite apps
+  beside `usage.json` in the app data directory (never uploaded) and includes
+  `clipboardRetentionDays` (default 7 for existing files). Favorite apps
   are listed first on an empty palette using the existing usage/name ordering
   (`Keyriven Monitor` stays exactly second on macOS even alongside favorites);
   favorite matches get a small boost in typed ranking; favorites toggle through
   the action panel. Quicklinks use `Label | URL | alias` lines in
   **Snippets & Quicklinks…** (app menu and status/tray menu); aliases such as
   `gh` resolve locally and open only validated `http://`/`https://` URLs.
+- **Usage ranking**: apps and built-in commands use the local shared Rust
+  `UsageStore` (hashed 128-bit keys only; no raw queries, clipboard text or
+  snippet text). Only successful app launches and command openings record use.
+  The deterministic bounded bonus is 0–50 (`min(uses,10)*4` plus recency
+  buckets ≤1 h +10, ≤1 day +7, ≤7 days +4, ≤30 days +1), small next to strong
+  text matches; exact user quicklink aliases are an explicit top priority tier
+  before truncation, unclaimed built-in `cb`/`sn` outranks normal app matches,
+  ties break deterministically, and the store is capped at 512 hashed entries.
+  Commands record their stable
+  result id (`command:clipboard-history` / `command:snippets`).
 - **Snippets**: managed in **Snippets & Quicklinks…** as `name | text` lines
-  (plain text; `
-` escape for newlines; `{date}` expands locally at query time).
+  (plain text; `\n` escape for newlines; `{date}` expands locally at query time).
   `!sig` shows a preview (bounded subtitle; full text in the action panel's
   Preview dialog) and Enter copies the expanded text. There is no system-wide
   expansion or automatic paste.
 - **Opt-in clipboard history**: disabled by default; enable in **Clipboard
   History…** (app/status menu on macOS, tray menu on Windows). Local, text-only
   JSON (`clipboard-history.json` beside `usage.json`), bounded to 100 entries,
-  64 KiB per entry, 1 MiB total and 7-day retention for unpinned entries (pinned
-  entries—max 50—skip automatic eviction; pin limit/bounds enforced). No network
-  calls or telemetry. The accessible manager provides search, copy, pin/unpin,
-  delete, clear (confirmation), pause/resume, exclusions (case-insensitive
-  substrings, max 32), manual **Capture current clipboard**, and live counts.
+  64 KiB per entry, 1 MiB total and configurable retention for unpinned entries
+  (`clipboardRetentionDays` in `personalization.json`, 1–365 days, default 7;
+  old files without the field load with 7). Expired unpinned entries are pruned
+  and persisted on startup, history access and retention changes (the stricter
+  of old/new windows, even while paused) with write errors surfaced. Pinned
+  entries (max 50, bounded by total size) skip automatic retention/eviction,
+  but **Clear history** removes all saved entries including pinned entries
+  after confirmation; both contextual actions and Settings use the same
+  semantics. No network calls or telemetry. The accessible manager provides
+  search, copy, pin/unpin, delete,
+  clear (confirmation), pause/resume, retention field, exclusions
+  (case-insensitive substrings, max 32), manual **Capture current clipboard**,
+  and live counts.
   - **macOS**: polling is a 0.5 s `changeCount` timer that runs only while
     enabled and unpaused (no timer when off/paused). Platform sensitive markers
     (`org.nspasteboard.ConcealedType`, `TransientType`, `AutoGeneratedType`,
@@ -372,9 +395,11 @@ catalog id). Usage is recorded only after a native open succeeds
 only names/paths needed to render and index; nothing is uploaded.
 
 BYOK AI keeps **no query/answer history** on either platform; favorite
-apps/quicklinks/snippets and clipboard preferences are stored locally in
-`personalization.json`, and clipboard text only when the user explicitly opts
-in (clearable, paginated/bounded, local file only). Secrets live only in the
+apps/quicklinks/snippets and clipboard preferences (including retention days)
+are stored locally in `personalization.json`, and clipboard text only when the
+user explicitly opts in (clearable including pinned entries, bounded, local
+file only). Usage records only hashed app/file/command identifiers, counts and
+recency timestamps — never queries, clipboard text or snippet text. Secrets live only in the
 environment or the OS secure store (Keychain / Windows Credential Manager);
 settings files contain only endpoint/model. Nothing is sent to any AI endpoint
 until Enter is pressed on an explicit `?` submission, and only to the
@@ -517,7 +542,7 @@ handshake.
 
 Data written by the app: `~/Library/Application Support/Keyriven/usage.json`,
 `personalization.json` (favorites/quicklinks/aliases/snippets/clipboard
-preferences), `clipboard-history.json` only when clipboard history is opted in
+preferences including `clipboardRetentionDays`), `clipboard-history.json` only when clipboard history is opted in
 (local plaintext; bounded/private file permissions), `apps-cache.json`,
 `instance.lock`; non-secret AI endpoint/model in `UserDefaults`
 (`KeyrivenAiBaseURL`, `KeyrivenAiModel`); the chosen global shortcut token in
@@ -549,7 +574,7 @@ offline) and `appCount > 0`, and prints Authenticode status
 
 Data written by the app: `%LOCALAPPDATA%\Keyriven\usage.json`,
 `personalization.json` (favorites/quicklinks/aliases/snippets/clipboard
-preferences), `clipboard-history.json` only when clipboard history is opted in
+preferences including `clipboardRetentionDays`), `clipboard-history.json` only when clipboard history is opted in
 (local plaintext, bounded), `apps-cache.json`, `files-cache.json`; non-secret AI
 endpoint/model in `%LOCALAPPDATA%\Keyriven\settings.json`. The API key is stored
 only in Windows Credential Manager (or environment), never in

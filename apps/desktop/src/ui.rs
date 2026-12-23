@@ -26,11 +26,13 @@ use crate::present::{
 };
 use crate::search::{ai_question, engine_query};
 use crate::settings::{
-    load_usage, save_usage, Accent, ColorScheme, FavoriteRef, Settings, UsageMap,
+    Accent, ColorScheme, FavoriteRef, Settings, MAX_CLIPBOARD_RETENTION_DAYS,
+    MIN_CLIPBOARD_RETENTION_DAYS,
 };
 use crate::shortcut::{Chord, ConflictState, ProcessGSettings, SetupOutcome};
 use crate::snippets::{parse_snippet_line, snippet_to_line, today_date};
 use crate::theme::{self, PaletteMode};
+use crate::usage::{load_usage, save_usage, UsageStore};
 use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
@@ -72,7 +74,7 @@ struct Launcher {
 
     apps: Vec<AppEntry>,
     settings: Settings,
-    usage: UsageMap,
+    usage: UsageStore,
     clipboard: ClipboardStore,
     clipboard_background_available: bool,
     system_dark: bool,
@@ -341,8 +343,16 @@ fn build_launcher(app: &gtk4::Application, hidden_launch: bool) -> Rc<RefCell<La
     let help_popover = build_help_popover(&help_btn);
 
     let wayland = clipboard::is_wayland_session();
-    let (clipboard, _clipboard_diag) =
+    let (mut clipboard, _clipboard_diag) =
         ClipboardStore::load(crate::settings::state_dir().join("clipboard-history.json"));
+    // Startup retention pruning persists before any new capture can occur,
+    // even when capture is paused or disabled; pinned entries are preserved.
+    let startup_clipboard_error = clipboard
+        .prune(
+            clipboard::now_epoch_secs(),
+            settings.clipboard_retention_days,
+        )
+        .err();
     let (ai_tx, ai_rx) = channel::<(u64, Result<String, String>)>();
     let launcher = Rc::new(RefCell::new(Launcher {
         window: window.clone(),
@@ -389,6 +399,12 @@ fn build_launcher(app: &gtk4::Application, hidden_launch: bool) -> Rc<RefCell<La
     }));
 
     apply_appearance(&launcher.borrow());
+    if let Some(err) = startup_clipboard_error {
+        set_status(
+            &launcher.borrow(),
+            Some(&format!("Clipboard history could not be saved: {err}")),
+        );
+    }
 
     // --- wiring ----------------------------------------------------------
     {
@@ -1781,7 +1797,39 @@ fn make_row(kind: &RowKind, copy: &RowCopy, icon_theme: &gtk4::IconTheme) -> gtk
     row
 }
 
+fn prune_clipboard_for_query(
+    clipboard: &mut ClipboardStore,
+    query: &str,
+    retention_days: u32,
+    now: u64,
+) -> Option<String> {
+    if query.trim_start().starts_with('~') {
+        clipboard.prune(now, retention_days).err()
+    } else {
+        None
+    }
+}
+
 fn refresh(st: &Rc<RefCell<Launcher>>) {
+    // History access (`~`) persists pruning before rendering rows and surfaces
+    // any write failure in the status line.
+    let prune_error = {
+        let mut l = st.borrow_mut();
+        let query = l.entry.text().to_string();
+        let retention = l.settings.clipboard_retention_days;
+        prune_clipboard_for_query(
+            &mut l.clipboard,
+            &query,
+            retention,
+            clipboard::now_epoch_secs(),
+        )
+    };
+    if let Some(err) = prune_error {
+        set_status(
+            &st.borrow(),
+            Some(&format!("Clipboard history could not be saved: {err}")),
+        );
+    }
     // Compute rows from a snapshot, store them, then render.
     let rows = {
         let l = st.borrow();
@@ -1809,6 +1857,7 @@ fn compute_rows(l: &Launcher) -> Vec<RowKind> {
         clipboard_enabled: l.settings.clipboard_history_enabled,
         clipboard_paused: l.settings.clipboard_history_paused,
         clipboard_background_available: l.clipboard_background_available,
+        clipboard_retention_days: l.settings.clipboard_retention_days,
         now: clipboard::now_epoch_secs(),
         date: date.as_str(),
         engine_items: &l.engine_items,
@@ -2276,8 +2325,9 @@ fn perform_context_action(st: &Rc<RefCell<Launcher>>, kind: RowKind, action_id: 
                 let pinned = action_id == "pin_clipboard";
                 let result = {
                     let mut l = st.borrow_mut();
+                    let retention = l.settings.clipboard_retention_days;
                     l.clipboard
-                        .set_pinned(&id, pinned, clipboard::now_epoch_secs())
+                        .set_pinned(&id, pinned, clipboard::now_epoch_secs(), retention)
                 };
                 refresh(st);
                 let l = st.borrow();
@@ -2288,8 +2338,28 @@ fn perform_context_action(st: &Rc<RefCell<Launcher>>, kind: RowKind, action_id: 
                 };
                 set_status(&l, Some(&message));
             }
+            "delete_clipboard" => {
+                let result = {
+                    let mut l = st.borrow_mut();
+                    l.clipboard.delete(&id)
+                };
+                let message = match result {
+                    Ok(true) => "Deleted clipboard entry".to_string(),
+                    Ok(false) => "Clipboard entry was already gone".to_string(),
+                    Err(err) => err,
+                };
+                refresh(st);
+                let l = st.borrow();
+                set_status(&l, Some(&message));
+            }
+            "clear_clipboard" => open_clear_clipboard_confirm(st),
             _ => {}
         },
+        RowKind::Command { id, prefix, .. } => {
+            if action_id == "open_command" {
+                activate_command(st, &id, &prefix);
+            }
+        }
         RowKind::Engine(item) => match action_id {
             "open_file" | "reveal_file" => {
                 if action_id == "open_file" && !is_file_engine_item(&item) {
@@ -2352,6 +2422,70 @@ fn perform_context_action(st: &Rc<RefCell<Launcher>>, kind: RowKind, action_id: 
     }
 }
 
+fn open_clear_clipboard_confirm(st: &Rc<RefCell<Launcher>>) {
+    let window = {
+        let mut l = st.borrow_mut();
+        l.open_dialogs += 1;
+        l.window.clone()
+    };
+    let dialog = gtk4::Dialog::new();
+    dialog.set_transient_for(Some(&window));
+    dialog.set_modal(true);
+    dialog.set_title(Some("Clear clipboard history"));
+    dialog.set_default_size(440, -1);
+    let content = dialog.content_area();
+    content.set_margin_start(18);
+    content.set_margin_end(18);
+    content.set_margin_top(14);
+    content.set_margin_bottom(14);
+    let label = gtk4::Label::new(Some(
+        "Clear all saved clipboard history, including pinned entries? This cannot be undone.",
+    ));
+    label.set_wrap(true);
+    label.set_max_width_chars(52);
+    label.set_xalign(0.0);
+    content.append(&label);
+    dialog.add_button("Cancel", gtk4::ResponseType::Cancel);
+    dialog.add_button("Clear", gtk4::ResponseType::Ok);
+    let st2 = st.clone();
+    dialog.connect_response(move |d, response| {
+        if response == gtk4::ResponseType::Ok {
+            let result = { st2.borrow_mut().clipboard.clear() };
+            let message = match result {
+                Ok(0) => "Clipboard history was already empty".to_string(),
+                Ok(_) => "Cleared saved clipboard history".to_string(),
+                Err(err) => format!("Could not clear clipboard history: {err}"),
+            };
+            refresh(&st2);
+            let l = st2.borrow();
+            set_status(&l, Some(&message));
+        }
+        d.close();
+    });
+    let st3 = st.clone();
+    dialog.connect_destroy(move |_| {
+        {
+            let mut l = st3.borrow_mut();
+            l.open_dialogs = l.open_dialogs.saturating_sub(1);
+        }
+        focus_entry(&st3);
+    });
+    dialog.present();
+}
+
+fn activate_command(st: &Rc<RefCell<Launcher>>, id: &str, prefix: &str) {
+    let entry = st.borrow().entry.clone();
+    entry.set_text(prefix);
+    entry.set_position(-1);
+    focus_entry(st);
+    let usage = {
+        let mut l = st.borrow_mut();
+        l.usage.record_success(id, clipboard::now_epoch_secs());
+        l.usage.clone()
+    };
+    save_usage(&usage);
+}
+
 type ClipboardDone = Rc<dyn Fn(Result<String, String>)>;
 
 fn capture_clipboard_from(
@@ -2382,6 +2516,7 @@ fn capture_clipboard_from(
                     let enabled = l.settings.clipboard_history_enabled;
                     let paused = l.settings.clipboard_history_paused;
                     let exclusions = l.settings.clipboard_exclusions.clone();
+                    let retention = l.settings.clipboard_retention_days;
                     let outcome = l.clipboard.record(
                         text.as_str(),
                         source,
@@ -2390,6 +2525,7 @@ fn capture_clipboard_from(
                         paused,
                         &exclusions,
                         clipboard::now_epoch_secs(),
+                        retention,
                     );
                     outcome
                 };
@@ -2435,13 +2571,13 @@ fn activate_row(st: &Rc<RefCell<Launcher>>, idx: usize) {
     match kind {
         RowKind::App(id) => {
             let ok = launch_app(&id);
-            {
-                let mut l = st.borrow_mut();
-                if ok {
-                    *l.usage.entry(id.clone()).or_insert(0) += 1;
-                    let usage = l.usage.clone();
-                    save_usage(&usage);
-                }
+            if ok {
+                let usage = {
+                    let mut l = st.borrow_mut();
+                    l.usage.record_success(&id, clipboard::now_epoch_secs());
+                    l.usage.clone()
+                };
+                save_usage(&usage);
             }
             if ok {
                 hide_launcher(st);
@@ -2466,6 +2602,7 @@ fn activate_row(st: &Rc<RefCell<Launcher>>, idx: usize) {
             display.clipboard().set_text(&text);
             set_status(&l, Some("Copied to clipboard"));
         }
+        RowKind::Command { id, prefix, .. } => activate_command(st, &id, &prefix),
         RowKind::Engine(item) => match item.action {
             Action::Copy => {
                 let l = st.borrow();
@@ -2692,11 +2829,19 @@ fn refresh_clipboard_manager(
     }
     let query = search.text().to_string();
     let now = clipboard::now_epoch_secs();
+    let prune_error = {
+        let mut l = st.borrow_mut();
+        let retention = l.settings.clipboard_retention_days;
+        l.clipboard.prune(now, retention).err()
+    };
+    if let Some(err) = prune_error {
+        status.set_text(&format!("Clipboard history could not be saved: {err}"));
+    }
     let (entries, total_stored, total_bytes) = {
         let l = st.borrow();
         let entries: Vec<crate::clipboard::ClipboardEntry> = l
             .clipboard
-            .visible_entries(&query, now)
+            .visible_entries(&query, now, l.settings.clipboard_retention_days)
             .into_iter()
             .cloned()
             .collect();
@@ -2799,8 +2944,9 @@ fn refresh_clipboard_manager(
             pin_btn.connect_clicked(move |_| {
                 let result = {
                     let mut l = st_cb.borrow_mut();
+                    let retention = l.settings.clipboard_retention_days;
                     l.clipboard
-                        .set_pinned(&id, new_pinned, clipboard::now_epoch_secs())
+                        .set_pinned(&id, new_pinned, clipboard::now_epoch_secs(), retention)
                 };
                 match result {
                     Ok(()) => {
@@ -2834,10 +2980,10 @@ fn refresh_clipboard_manager(
                     let mut l = st_cb.borrow_mut();
                     l.clipboard.delete(&id)
                 };
-                status_cb.set_text(match result {
-                    Ok(true) => "Deleted clipboard entry.",
-                    Ok(false) => "Clipboard entry was already gone.",
-                    Err(_) => "Could not delete clipboard entry.",
+                status_cb.set_text(&match result {
+                    Ok(true) => "Deleted clipboard entry.".to_string(),
+                    Ok(false) => "Clipboard entry was already gone.".to_string(),
+                    Err(err) => format!("Could not delete clipboard entry: {err}"),
                 });
                 refresh_clipboard_manager(&st_cb, &list_cb, &search_cb, &status_cb, &summary_cb);
             });
@@ -2944,6 +3090,17 @@ fn open_settings(st: &Rc<RefCell<Launcher>>) {
     clipboard_enabled_check.set_active(settings.clipboard_history_enabled);
     let clipboard_paused_check = gtk4::CheckButton::with_label("Pause clipboard capture");
     clipboard_paused_check.set_active(settings.clipboard_history_paused);
+    let clipboard_retention_spin = gtk4::SpinButton::with_range(
+        MIN_CLIPBOARD_RETENTION_DAYS as f64,
+        MAX_CLIPBOARD_RETENTION_DAYS as f64,
+        1.0,
+    );
+    clipboard_retention_spin.set_numeric(true);
+    clipboard_retention_spin.set_value(settings.clipboard_retention_days as f64);
+    clipboard_retention_spin.update_property(&[gtk4::accessible::Property::Label(
+        "Clipboard retention days for unpinned entries (1 to 365)",
+    )]);
+    clipboard_retention_spin.set_halign(gtk4::Align::Start);
     let clipboard_exclusions_text = gtk4::TextView::new();
     clipboard_exclusions_text.set_wrap_mode(gtk4::WrapMode::WordChar);
     clipboard_exclusions_text.set_hexpand(true);
@@ -3021,9 +3178,15 @@ fn open_settings(st: &Rc<RefCell<Launcher>>) {
     body.append(&clipboard_heading);
     body.append(&clipboard_enabled_check);
     body.append(&clipboard_paused_check);
+    let retention_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let retention_label = gtk4::Label::new(Some("Retention for unpinned entries (days, 1-365):"));
+    retention_label.set_xalign(0.0);
+    retention_row.append(&retention_label);
+    retention_row.append(&clipboard_retention_spin);
+    body.append(&retention_row);
     let clipboard_note = gtk4::Label::new(Some(
-        "Text only, stored locally under your state directory; never uploaded or logged.          Auto-removed after 7 days unless pinned; bounded to 100 entries, 64 KiB per entry and 1 MiB total.          Sensitive platform markers and the exclusions below (one per line, case-insensitive substring) are skipped.          On GNOME Wayland background capture is unavailable: use Capture current clipboard while Keyriven is focused. \n\
-         Limitations: password managers that do not mark the clipboard as sensitive cannot be detected; pause capture when copying secrets.",
+        "Text only, stored locally under your state directory; never uploaded or logged. Unpinned entries expire after the configured retention window (default 7 days); pinned entries stay until unpinned or cleared. Bounded to 100 entries, 64 KiB per entry and 1 MiB total. Sensitive platform markers and the exclusions below (one per line, case-insensitive substring) are skipped. On GNOME Wayland background capture is unavailable: use Capture current clipboard while Keyriven is focused. \n\
+         Limitations: password managers that do not mark the clipboard as sensitive cannot be detected; pause capture when copying secrets. Clear history removes all entries, including pinned entries.",
     ));
     clipboard_note.set_xalign(0.0);
     clipboard_note.set_wrap(true);
@@ -3175,15 +3338,15 @@ fn open_settings(st: &Rc<RefCell<Launcher>>) {
             confirm.connect_response(move |d, response| {
                 if response == gtk4::ResponseType::Ok {
                     let result = { st_confirm.borrow_mut().clipboard.clear() };
-                    status_confirm.set_text(match result {
+                    status_confirm.set_text(&match result {
                         Ok(count) => {
                             if count == 0 {
-                                "Clipboard history was already empty."
+                                "Clipboard history was already empty.".to_string()
                             } else {
-                                "Cleared saved clipboard history."
+                                "Cleared saved clipboard history.".to_string()
                             }
                         }
-                        Err(_) => "Could not clear clipboard history.",
+                        Err(err) => format!("Could not clear clipboard history: {err}"),
                     });
                     refresh_clipboard_manager(
                         &st_confirm,
@@ -3314,6 +3477,14 @@ fn open_settings(st: &Rc<RefCell<Launcher>>) {
         }
         let clipboard_enabled = clipboard_enabled_check.is_active();
         let clipboard_paused = clipboard_paused_check.is_active();
+        let clipboard_retention_days = clipboard_retention_spin.value().round() as u32;
+        if !(MIN_CLIPBOARD_RETENTION_DAYS..=MAX_CLIPBOARD_RETENTION_DAYS)
+            .contains(&clipboard_retention_days)
+        {
+            warning2.set_text("Clipboard retention must be 1-365 days.");
+            warning2.set_visible(true);
+            return;
+        }
         let base = base_entry.text().to_string();
         let model = model_entry.text().to_string();
         if base.trim().is_empty() || model.trim().is_empty() {
@@ -3350,12 +3521,27 @@ fn open_settings(st: &Rc<RefCell<Launcher>>) {
             clipboard_history_enabled: clipboard_enabled,
             clipboard_history_paused: clipboard_paused,
             clipboard_exclusions,
+            clipboard_retention_days,
             first_launch_complete,
             welcome_done,
             shortcut_enabled,
             shortcut_binding,
             autostart_enabled,
         };
+        let prune_result = {
+            let mut l = st2.borrow_mut();
+            let previous = l.settings.clipboard_retention_days;
+            l.clipboard.prune_for_retention_change(
+                previous,
+                new_settings.clipboard_retention_days,
+                clipboard::now_epoch_secs(),
+            )
+        };
+        if let Err(e) = prune_result {
+            warning2.set_text(&format!("Could not prune clipboard history: {e}"));
+            warning2.set_visible(true);
+            return;
+        }
         if let Err(e) = new_settings.save() {
             warning2.set_text(&format!("Could not save settings: {e}"));
             warning2.set_visible(true);
@@ -3408,4 +3594,76 @@ fn submit_ai(st: &Rc<RefCell<Launcher>>, text: &str) {
         let result = ai::ask(&config, &question).map_err(|e| e.to_string());
         let _ = tx.send((generation, result));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_query_prunes_persisted_entries_with_explicit_clock_and_surfaces_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "keyriven-ui-prune-{}-{}",
+            std::process::id(),
+            clipboard::now_epoch_secs()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clipboard-history.json");
+        let (mut store, diag) = ClipboardStore::load(path.clone());
+        assert!(diag.is_none());
+        store
+            .record(
+                "old unpinned secret",
+                "x11",
+                false,
+                true,
+                false,
+                &[],
+                1_000,
+                1,
+            )
+            .id
+            .unwrap();
+        let pinned = store
+            .record("pinned keep", "x11", false, true, false, &[], 1_000, 1)
+            .id
+            .unwrap();
+        store.set_pinned(&pinned, true, 1_000, 1).unwrap();
+
+        let later = 1_000 + 2 * 86_400 + 1;
+        // Non-history queries do not prune/persist.
+        assert!(prune_clipboard_for_query(&mut store, "normal", 1, later).is_none());
+        assert_eq!(store.len(), 2);
+        // History access prunes with the explicit clock even while paused.
+        assert!(prune_clipboard_for_query(&mut store, "~", 1, later).is_none());
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.entries()[0].id, pinned);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("old unpinned secret"));
+        assert!(raw.contains("pinned keep"));
+        let (reloaded, diag) = ClipboardStore::load(path.clone());
+        assert!(diag.is_none());
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded.entries()[0].id, pinned);
+
+        // Failed history-prune writes surface and retry even without new
+        // expiration once the path is writable again.
+        store
+            .record("retry secret", "x11", false, true, false, &[], later, 1)
+            .id
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, b"blocked").unwrap();
+        let retry_time = later + 2 * 86_400 + 1;
+        assert!(prune_clipboard_for_query(&mut store, "~", 1, retry_time).is_some());
+        assert_eq!(store.len(), 1);
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(prune_clipboard_for_query(&mut store, "~", 1, retry_time).is_none());
+        assert_eq!(store.len(), 1);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("retry secret"));
+        assert!(raw.contains("pinned keep"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

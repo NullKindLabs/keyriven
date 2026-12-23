@@ -223,6 +223,7 @@ final class ResultRowView: NSView {
         let isSymbol = result.resultKind == .calculator || result.resultKind == .ai
             || result.resultKind == .hint || result.resultKind == .snippet
             || result.resultKind == .quicklink || result.resultKind == .clipboard
+            || result.resultKind == .command
             || result.iconRef == NativeApp.monitorCommandIconRef
         iconView.contentTintColor = isSymbol ? PaletteTheme.accent : nil
         let accessibleLabel = result.subtitle.isEmpty
@@ -253,6 +254,7 @@ final class ResultRowView: NSView {
                 let isSymbol = result?.resultKind == .calculator || result?.resultKind == .ai
                     || result?.resultKind == .hint || result?.resultKind == .snippet
                     || result?.resultKind == .quicklink || result?.resultKind == .clipboard
+                    || result?.resultKind == .command
                     || result?.iconRef == NativeApp.monitorCommandIconRef
                 iconView.contentTintColor = isSymbol ? PaletteTheme.accent : nil
             }
@@ -286,6 +288,8 @@ final class ResultRowView: NSView {
             return "Press Return to open this file."
         case .openUrl:
             return "Press Return to open this link."
+        case .openCommand:
+            return "Press Return to open this command."
         case .askAi:
             return "Press Return to ask your configured AI provider."
         case .copy:

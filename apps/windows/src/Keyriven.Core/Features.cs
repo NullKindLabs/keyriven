@@ -29,6 +29,7 @@ public sealed class CorePersonalization
     public bool ClipboardEnabled { get; set; }
     public bool ClipboardPaused { get; set; }
     public List<string> ClipboardExclusions { get; set; } = new();
+    public int ClipboardRetentionDays { get; set; } = 7;
 }
 
 public sealed class CoreContextAction

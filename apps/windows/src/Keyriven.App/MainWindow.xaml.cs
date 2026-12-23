@@ -760,6 +760,46 @@ public partial class MainWindow : Window
                     ShowError("Could not reveal the file", ex.Message);
                 }
                 break;
+            case "open_command":
+                OpenCommand(result);
+                break;
+            case "pin_clipboard":
+            case "unpin_clipboard":
+                if (TryClipboardEntryId(result, out var pinId))
+                {
+                    try
+                    {
+                        var pinned = action.Kind == "pin_clipboard";
+                        _core.ClipboardPin(pinId, pinned);
+                        RefreshResults(result.Id);
+                        Announce(pinned ? "Pinned clipboard entry" : "Unpinned clipboard entry");
+                        FocusSearchBox(selectAll: false);
+                    }
+                    catch (Exception ex)
+                    {
+                        ShowError("Could not update clipboard entry", ex.Message);
+                    }
+                }
+                break;
+            case "delete_clipboard":
+                if (TryClipboardEntryId(result, out var deleteId))
+                {
+                    try
+                    {
+                        _core.ClipboardDelete(deleteId);
+                        RefreshResults(preserveSelectionId: null);
+                        Announce("Deleted clipboard entry");
+                        FocusSearchBox(selectAll: false);
+                    }
+                    catch (Exception ex)
+                    {
+                        ShowError("Could not delete clipboard entry", ex.Message);
+                    }
+                }
+                break;
+            case "clear_clipboard":
+                ConfirmClearClipboardHistory();
+                break;
             case "preview":
                 ShowPreview(result.Title, result.Value);
                 break;
@@ -772,6 +812,67 @@ public partial class MainWindow : Window
                 FocusSearchBox(selectAll: false);
                 break;
         }
+    }
+
+    private static bool TryClipboardEntryId(CoreResult result, out string id)
+    {
+        const string prefix = "clipboard:";
+        if (result.Kind == "clipboard" && result.Id.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            id = result.Id[prefix.Length..];
+            return id.Length > 0;
+        }
+        id = string.Empty;
+        return false;
+    }
+
+    private void OpenCommand(CoreResult result)
+    {
+        if (result.Kind != "command" || string.IsNullOrEmpty(result.Value))
+        {
+            return;
+        }
+        CloseContextPanel(refocus: false);
+        CancelAi();
+        _suppressTextChanged = true;
+        SearchBox.Text = result.Value;
+        _suppressTextChanged = false;
+        Placeholder.Visibility = string.IsNullOrEmpty(SearchBox.Text)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        SearchBox.CaretIndex = SearchBox.Text.Length;
+        RefreshResults(preserveSelectionId: null);
+        _viewModel.RecordUse(result);
+        FocusSearchBox(selectAll: false);
+        Announce("Opened " + result.Title);
+    }
+
+    private void ConfirmClearClipboardHistory()
+    {
+        _ignoreDeactivateUntil = Environment.TickCount64 + 800;
+        var answer = MessageBox.Show(
+            this,
+            "This removes all saved clipboard entries, including pinned entries from this PC? This cannot be undone.",
+            "Clear Clipboard History",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+        _ignoreDeactivateUntil = Environment.TickCount64 + 200;
+        if (answer != MessageBoxResult.Yes)
+        {
+            FocusSearchBox(selectAll: false);
+            return;
+        }
+        try
+        {
+            var cleared = _core.ClipboardClear();
+            RefreshResults(preserveSelectionId: null);
+            Announce(cleared == 0 ? "Clipboard history was already empty" : "Cleared clipboard history");
+        }
+        catch (Exception ex)
+        {
+            ShowError("Could not clear clipboard history", ex.Message);
+        }
+        FocusSearchBox(selectAll: false);
     }
 
     private void ShowPreview(string title, string text)
@@ -875,6 +976,9 @@ public partial class MainWindow : Window
                 {
                     ShowError("Could not open link", ex.Message);
                 }
+                break;
+            case "open_command":
+                OpenCommand(result);
                 break;
             case "ask_ai":
                 SubmitAi(result.Value);

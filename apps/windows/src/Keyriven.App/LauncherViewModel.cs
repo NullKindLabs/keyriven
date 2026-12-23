@@ -440,6 +440,7 @@ public sealed class LauncherViewModel : INotifyPropertyChanged
                 "snippet" => "!",
                 "quicklink" => "↗",
                 "clipboard" => "≡",
+                "command" => ">",
                 "hint" => "i",
                 _ => string.Empty,
             };
@@ -484,6 +485,7 @@ public sealed class LauncherViewModel : INotifyPropertyChanged
                 "open_file" => "Enter Open file",
                 "ask_ai" => "Enter Ask AI",
                 "open_url" => "Enter Open link",
+                "open_command" => "Enter Open command",
                 "copy" => "Enter Copy result",
                 _ => string.Empty,
             };
