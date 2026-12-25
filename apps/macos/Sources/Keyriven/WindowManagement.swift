@@ -484,6 +484,7 @@ struct SwitcherLifecycle {
         if mask.contains(.option) { base |= UInt32(optionKey) }
         if mask.contains(.shift) { base |= UInt32(shiftKey) }
         if mask.contains(.command) { base |= UInt32(cmdKey) }
+        guard base != 0 else { return [0] }
 
         var combos: [UInt32] = []
         for candidate in [base, base | UInt32(shiftKey), 0] where !combos.contains(candidate) {

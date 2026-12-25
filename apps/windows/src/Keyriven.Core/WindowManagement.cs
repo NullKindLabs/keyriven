@@ -215,6 +215,10 @@ public static class SwitcherModifierPolicy
     /// </summary>
     public static SwitcherHoldModifiers[] EscapeModifierCombinations(SwitcherHoldModifiers hold)
     {
+        if (hold.IsEmpty)
+        {
+            return new[] { hold };
+        }
         var combos = new List<SwitcherHoldModifiers>(3);
         foreach (var candidate in new[]
         {
