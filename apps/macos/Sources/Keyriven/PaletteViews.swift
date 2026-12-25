@@ -290,6 +290,8 @@ final class ResultRowView: NSView {
             return "Press Return to open this link."
         case .openCommand:
             return "Press Return to open this command."
+        case .focusWindow:
+            return "Press Return to focus this window."
         case .askAi:
             return "Press Return to ask your configured AI provider."
         case .copy:
