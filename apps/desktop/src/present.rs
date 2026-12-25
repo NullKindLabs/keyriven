@@ -1748,7 +1748,11 @@ mod tests {
             pid: Some(42),
             app_name: "Code".to_string(),
             title: "geometry.rs".to_string(),
-            ..Default::default()
+            frame: crate::window_mgmt::WmRect::default(),
+            monitor_id: String::new(),
+            minimized: false,
+            maximized: false,
+            active: false,
         }];
         let on = compute_rows_with_windows(&base, true, &wins, None);
         assert!(matches!(&on[0], RowKind::Window { id, .. } if id == "w1"));

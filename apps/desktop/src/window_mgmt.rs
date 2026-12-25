@@ -561,14 +561,22 @@ mod tests {
                 pid: Some(10),
                 app_name: "Firefox".to_string(),
                 title: "Docs — Keyriven".to_string(),
-                ..Default::default()
+                frame: WmRect::default(),
+                monitor_id: String::new(),
+                minimized: false,
+                maximized: false,
+                active: false,
             },
             WmWindow {
                 id: "2".to_string(),
                 pid: Some(20),
                 app_name: "Terminal".to_string(),
                 title: "cargo test".to_string(),
-                ..Default::default()
+                frame: WmRect::default(),
+                monitor_id: String::new(),
+                minimized: false,
+                maximized: false,
+                active: false,
             },
         ];
         assert_eq!(filter_windows("", &windows, 6).len(), 2);
