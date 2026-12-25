@@ -102,7 +102,8 @@ struct X11Api {
         *mut c_ulong,
         *mut *mut c_uchar,
     ) -> c_int,
-    get_window_attributes: unsafe extern "C" fn(*mut c_void, c_ulong, *mut XWindowAttributes) -> c_int,
+    get_window_attributes:
+        unsafe extern "C" fn(*mut c_void, c_ulong, *mut XWindowAttributes) -> c_int,
     translate_coordinates: unsafe extern "C" fn(
         *mut c_void,
         c_ulong,
@@ -118,8 +119,9 @@ struct X11Api {
     flush: unsafe extern "C" fn(*mut c_void) -> c_int,
     sync: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
     free: unsafe extern "C" fn(*mut c_void) -> c_int,
-    set_error_handler:
-        unsafe extern "C" fn(Option<extern "C" fn(*mut c_void, *mut c_void) -> c_int>) -> *mut c_void,
+    set_error_handler: unsafe extern "C" fn(
+        Option<extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
+    ) -> *mut c_void,
 }
 
 unsafe fn load_sym<T>(lib: *mut c_void, name: &str) -> Option<T> {
@@ -311,7 +313,7 @@ impl X11Session {
             data: XClientMessageData { l: data },
         };
         // SAFETY: XClientMessageEvent matches XEvent layout for ClientMessage.
-        let ok = unsafe {
+        unsafe {
             let sent = (self.api.send_event)(
                 self.display,
                 self.root,
@@ -322,15 +324,15 @@ impl X11Session {
             (self.api.flush)(self.display);
             (self.api.sync)(self.display, 0);
             sent != 0 && !LAST_X_ERROR.load(Ordering::SeqCst)
-        };
-        ok
+        }
     }
 
     fn window_frame(&self, window: c_ulong, extents: FrameExtents) -> Option<Rect> {
         let mut attrs = std::mem::MaybeUninit::<XWindowAttributes>::zeroed();
         LAST_X_ERROR.store(false, Ordering::SeqCst);
         // SAFETY: attrs is valid writable memory.
-        let ok = unsafe { (self.api.get_window_attributes)(self.display, window, attrs.as_mut_ptr()) };
+        let ok =
+            unsafe { (self.api.get_window_attributes)(self.display, window, attrs.as_mut_ptr()) };
         if ok == 0 || LAST_X_ERROR.load(Ordering::SeqCst) {
             return None;
         }
@@ -434,7 +436,10 @@ impl X11Session {
 
     fn parse_window_id(id: &str) -> Result<c_ulong, String> {
         let trimmed = id.trim();
-        let raw = if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        let raw = if let Some(hex) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
             c_ulong::from_str_radix(hex, 16)
         } else {
             trimmed.parse::<c_ulong>()

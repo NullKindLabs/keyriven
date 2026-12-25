@@ -320,7 +320,9 @@ fn normalize_key_token(raw: &str) -> Option<String> {
             let valid_fn = other.starts_with('f')
                 && other.len() >= 2
                 && other.len() <= 3
-                && other[1..].parse::<u8>().is_ok_and(|n| (1..=12).contains(&n));
+                && other[1..]
+                    .parse::<u8>()
+                    .is_ok_and(|n| (1..=12).contains(&n));
             if valid_single || valid_fn {
                 return Some(other.to_string());
             }
@@ -423,10 +425,20 @@ pub fn os_reserved_reason(platform: PlatformKind, chord: &ShortcutChord) -> Opti
             if chord.meta && !chord.ctrl && !chord.alt && !chord.shift && chord.key == "space" {
                 return Some("Reserved by macOS Spotlight (Cmd+Space).");
             }
-            if chord.meta && !chord.ctrl && !chord.alt && !chord.shift && matches!(chord.key.as_str(), "q" | "h" | "w") {
+            if chord.meta
+                && !chord.ctrl
+                && !chord.alt
+                && !chord.shift
+                && matches!(chord.key.as_str(), "q" | "h" | "w")
+            {
                 return Some("Reserved by macOS application/window shortcut.");
             }
-            if chord.ctrl && !chord.meta && !chord.alt && !chord.shift && matches!(chord.key.as_str(), "left" | "right" | "up" | "down") {
+            if chord.ctrl
+                && !chord.meta
+                && !chord.alt
+                && !chord.shift
+                && matches!(chord.key.as_str(), "left" | "right" | "up" | "down")
+            {
                 return Some("Typically reserved by macOS Mission Control / Spaces.");
             }
         }
@@ -447,14 +459,27 @@ pub fn os_reserved_reason(platform: PlatformKind, chord: &ShortcutChord) -> Opti
                 return Some("Reserved by Windows security screen (Ctrl+Alt+Delete).");
             }
         }
-        PlatformKind::LinuxX11 | PlatformKind::LinuxWaylandGnome | PlatformKind::LinuxWaylandGeneric => {
+        PlatformKind::LinuxX11
+        | PlatformKind::LinuxWaylandGnome
+        | PlatformKind::LinuxWaylandGeneric => {
             if chord.alt && !chord.ctrl && chord.key == "tab" {
                 return Some("Reserved by desktop window switcher (Alt+Tab).");
             }
-            if chord.meta && !chord.ctrl && !chord.alt && matches!(chord.key.as_str(), "tab" | "space" | "left" | "right" | "up" | "down" | "l") {
+            if chord.meta
+                && !chord.ctrl
+                && !chord.alt
+                && matches!(
+                    chord.key.as_str(),
+                    "tab" | "space" | "left" | "right" | "up" | "down" | "l"
+                )
+            {
                 return Some("Reserved by desktop shell shortcut (Super).");
             }
-            if chord.alt && !chord.ctrl && !chord.shift && matches!(chord.key.as_str(), "f4" | "f10" | "space") {
+            if chord.alt
+                && !chord.ctrl
+                && !chord.shift
+                && matches!(chord.key.as_str(), "f4" | "f10" | "space")
+            {
                 return Some("Reserved by desktop window-menu shortcut.");
             }
             if chord.ctrl && chord.alt && !chord.shift && chord.key == "delete" {
@@ -591,9 +616,7 @@ pub fn plan_shortcuts(
     let launcher_chord = launcher_hotkey.and_then(ShortcutChord::parse);
     let occupied_map: HashMap<ShortcutChord, &str> = occupied
         .iter()
-        .filter_map(|item| {
-            ShortcutChord::parse(&item.chord).map(|c| (c, item.source.as_str()))
-        })
+        .filter_map(|item| ShortcutChord::parse(&item.chord).map(|c| (c, item.source.as_str())))
         .collect();
     let mut claimed: HashMap<ShortcutChord, &'static str> = HashMap::new();
     let mut out = Vec::with_capacity(WindowShortcutAction::ALL.len());
@@ -641,7 +664,9 @@ pub fn plan_shortcuts(
         } else if let Some(source) = occupied_map.get(&chord) {
             Some(format!("Already used by {source}."))
         } else if let Some(prev_label) = claimed.get(&chord) {
-            Some(format!("Duplicate shortcut (also assigned to {prev_label})."))
+            Some(format!(
+                "Duplicate shortcut (also assigned to {prev_label})."
+            ))
         } else {
             claimed.insert(chord.clone(), action.label());
             None
@@ -696,7 +721,9 @@ pub fn load_window_settings(path: Option<&Path>) -> (WindowSettings, Option<Stri
                     if let Some(action) = WindowShortcutAction::parse(&k) {
                         let trimmed = v.trim();
                         if trimmed.is_empty() {
-                            valid.shortcuts.insert(action.id().to_string(), String::new());
+                            valid
+                                .shortcuts
+                                .insert(action.id().to_string(), String::new());
                         } else if let Some(chord) = ShortcutChord::parse(trimmed) {
                             valid
                                 .shortcuts

@@ -140,6 +140,98 @@ public sealed class CoreWindowSettingsEnvelope
     public string? Diagnostic { get; set; }
 }
 
+/// <summary>Hold-modifier mask derived from the actual bound switcher chord.</summary>
+public readonly record struct SwitcherHoldModifiers(bool Ctrl, bool Alt, bool Shift)
+{
+    public bool IsEmpty => !Ctrl && !Alt && !Shift;
+}
+
+/// <summary>
+/// Pure switcher release/cancellation policy shared by the WPF coordinator and
+/// cross-platform xUnit regression tests. Handles customized chords (including
+/// Shift-only bindings) and fast tap-and-release before polling starts.
+/// </summary>
+public static class SwitcherModifierPolicy
+{
+    public static SwitcherHoldModifiers HoldModifiersForChord(string? canonicalChord)
+    {
+        if (string.IsNullOrWhiteSpace(canonicalChord))
+        {
+            return new SwitcherHoldModifiers(Ctrl: false, Alt: true, Shift: false);
+        }
+        var parts = canonicalChord
+            .ToLowerInvariant()
+            .Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length < 2)
+        {
+            return new SwitcherHoldModifiers(Ctrl: false, Alt: false, Shift: false);
+        }
+        var ctrl = false;
+        var alt = false;
+        var shift = false;
+        for (var i = 0; i < parts.Length - 1; i++)
+        {
+            switch (parts[i])
+            {
+                case "ctrl":
+                case "control":
+                    ctrl = true;
+                    break;
+                case "alt":
+                case "option":
+                    alt = true;
+                    break;
+                case "shift":
+                    shift = true;
+                    break;
+            }
+        }
+        // Track base modifiers (Ctrl/Alt) so releasing Shift on a reverse chord
+        // (e.g. Ctrl+Alt+Shift+Tab) keeps cycling cleanly; fall back to Shift
+        // only for Shift-only custom bindings (e.g. Shift+F12).
+        return (ctrl || alt)
+            ? new SwitcherHoldModifiers(ctrl, alt, Shift: false)
+            : new SwitcherHoldModifiers(Ctrl: false, Alt: false, Shift: shift);
+    }
+
+    public static bool ShouldCommit(
+        SwitcherHoldModifiers hold,
+        bool ctrlDown,
+        bool altDown,
+        bool shiftDown)
+    {
+        if (hold.IsEmpty)
+        {
+            return true;
+        }
+        return (hold.Ctrl && !ctrlDown)
+            || (hold.Alt && !altDown)
+            || (hold.Shift && !shiftDown);
+    }
+
+    /// <summary>
+    /// Deduplicated Escape modifier combinations to register while the switcher
+    /// HUD is visible: held chord, held chord + Shift (reverse cycle), and bare Escape.
+    /// </summary>
+    public static SwitcherHoldModifiers[] EscapeModifierCombinations(SwitcherHoldModifiers hold)
+    {
+        var combos = new List<SwitcherHoldModifiers>(3);
+        foreach (var candidate in new[]
+        {
+            hold,
+            hold with { Shift = true },
+            new SwitcherHoldModifiers(Ctrl: false, Alt: false, Shift: false),
+        })
+        {
+            if (!combos.Contains(candidate))
+            {
+                combos.Add(candidate);
+            }
+        }
+        return combos.ToArray();
+    }
+}
+
 public sealed partial class KeyrivenCoreBridge
 {
     public CoreWindowSettingsEnvelope WmSettingsGet(string platform = "windows")

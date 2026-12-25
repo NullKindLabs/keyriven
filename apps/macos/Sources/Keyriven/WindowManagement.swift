@@ -441,10 +441,102 @@ private final class WindowSwitcherHUD {
     }
 }
 
+// MARK: - Switcher hold-modifier & lifecycle helpers (pure, unit-testable)
+
+enum SwitcherBeginOutcome: Equatable {
+    case open(generation: UInt64, holdMask: NSEvent.ModifierFlags)
+    case commitImmediately
+}
+
+enum SwitcherEventOutcome: Equatable {
+    case ignore
+    case commit
+    case cancel
+}
+
+/// Derives hold modifiers from the actual registered switcher chord and tracks
+/// switcher lifecycle generations so fast releases or Esc cancellations never
+/// hang the HUD or double-commit.
+struct SwitcherLifecycle {
+    private(set) var generation: UInt64 = 0
+    private(set) var isActive = false
+    private(set) var holdMask: NSEvent.ModifierFlags = []
+
+    static func modifierFlags(fromCarbonModifiers raw: UInt32) -> NSEvent.ModifierFlags {
+        var flags: NSEvent.ModifierFlags = []
+        if raw & UInt32(controlKey) != 0 { flags.insert(.control) }
+        if raw & UInt32(optionKey) != 0 { flags.insert(.option) }
+        if raw & UInt32(shiftKey) != 0 { flags.insert(.shift) }
+        if raw & UInt32(cmdKey) != 0 { flags.insert(.command) }
+        return flags
+    }
+
+    static func holdMask(forCarbonModifiers raw: UInt32) -> NSEvent.ModifierFlags {
+        let all = modifierFlags(fromCarbonModifiers: raw)
+        let primary = all.intersection([.control, .option, .command])
+        return primary.isEmpty ? all : primary
+    }
+
+    static func escapeModifierCombinations(forCarbonModifiers raw: UInt32) -> [UInt32] {
+        let mask = holdMask(forCarbonModifiers: raw)
+        var base: UInt32 = 0
+        if mask.contains(.control) { base |= UInt32(controlKey) }
+        if mask.contains(.option) { base |= UInt32(optionKey) }
+        if mask.contains(.shift) { base |= UInt32(shiftKey) }
+        if mask.contains(.command) { base |= UInt32(cmdKey) }
+
+        var combos: [UInt32] = []
+        for candidate in [base, base | UInt32(shiftKey), 0] where !combos.contains(candidate) {
+            combos.append(candidate)
+        }
+        return combos
+    }
+
+    static func isReleased(currentFlags: NSEvent.ModifierFlags, holdMask: NSEvent.ModifierFlags) -> Bool {
+        guard !holdMask.isEmpty else { return true }
+        return currentFlags.intersection(holdMask) != holdMask
+    }
+
+    mutating func begin(carbonModifiers: UInt32, currentFlags: NSEvent.ModifierFlags) -> SwitcherBeginOutcome {
+        let mask = Self.holdMask(forCarbonModifiers: carbonModifiers)
+        if Self.isReleased(currentFlags: currentFlags, holdMask: mask) {
+            _ = deactivate()
+            return .commitImmediately
+        }
+        generation &+= 1
+        if generation == 0 { generation = 1 }
+        isActive = true
+        holdMask = mask
+        return .open(generation: generation, holdMask: mask)
+    }
+
+    mutating func flagsChanged(generation eventGeneration: UInt64, currentFlags: NSEvent.ModifierFlags) -> SwitcherEventOutcome {
+        guard isActive, eventGeneration == generation else { return .ignore }
+        guard Self.isReleased(currentFlags: currentFlags, holdMask: holdMask) else { return .ignore }
+        _ = deactivate()
+        return .commit
+    }
+
+    mutating func cancel(generation eventGeneration: UInt64) -> SwitcherEventOutcome {
+        guard isActive, eventGeneration == generation else { return .ignore }
+        _ = deactivate()
+        return .cancel
+    }
+
+    mutating func deactivate() -> UInt64 {
+        generation &+= 1
+        if generation == 0 { generation = 1 }
+        isActive = false
+        holdMask = []
+        return generation
+    }
+}
+
 // MARK: - Opt-in coordinator with Carbon hotkeys & release-to-activate switcher
 
 final class WindowManagementCoordinator {
-    private static let hotkeySignature: OSType = 0x4B56_574D // 'KVWM'
+    static let hotkeySignature: OSType = 0x4B56_574D // 'KVWM'
+    private static let escapeKeyCode: UInt32 = 53
 
     private let core: KeyrivenCore
     let adapter = MacWindowAdapter()
@@ -452,12 +544,16 @@ final class WindowManagementCoordinator {
     private var handlerRef: EventHandlerRef?
     private var registeredRefs: [UInt32: EventHotKeyRef] = [:]
     private var idToAction: [UInt32: String] = [:]
+    private var idToBinding: [UInt32: HotkeyBinding] = [:]
+    private var escapeHotKeyRefs: [UInt32: EventHotKeyRef] = [:]
     private var nextId: UInt32 = 1
     private var launcherHotkeyToken: String?
+    private var switcherLifecycle = SwitcherLifecycle()
     private var switcherLocalFlagsMonitor: Any?
     private var switcherGlobalFlagsMonitor: Any?
     private var switcherLocalKeyMonitor: Any?
-    private var switcherHoldMask: NSEvent.ModifierFlags = []
+    private var switcherGlobalKeyMonitor: Any?
+    private var switcherReleaseTimer: Timer?
     private(set) var lastPlan: [CorePlannedShortcut] = []
     private(set) var lastCapabilities: CoreCapabilityReport?
     private(set) var lastError: String?
@@ -468,6 +564,16 @@ final class WindowManagementCoordinator {
 
     deinit {
         stop()
+    }
+
+    func handlesHotKey(signature: OSType, id: UInt32) -> Bool {
+        let ids = Set(idToAction.keys).union(escapeHotKeyRefs.keys)
+        return CarbonHotKeyRouter.shouldHandle(
+            expectedSignature: Self.hotkeySignature,
+            registeredIDs: ids,
+            receivedSignature: signature,
+            receivedID: id
+        )
     }
 
     func start(launcherHotkey: HotkeyBinding?) {
@@ -560,8 +666,7 @@ final class WindowManagementCoordinator {
             guard mutablePlan[index].status == "ready",
                   let binding = HotkeyPlanner.parse(mutablePlan[index].binding)
             else { continue }
-            let id = nextId
-            nextId &+= 1
+            let id = allocateHotKeyID()
             let hotKeyID = EventHotKeyID(signature: Self.hotkeySignature, id: id)
             var ref: EventHotKeyRef?
             let status = RegisterEventHotKey(
@@ -575,6 +680,7 @@ final class WindowManagementCoordinator {
             if status == noErr, let ref = ref {
                 registeredRefs[id] = ref
                 idToAction[id] = mutablePlan[index].action
+                idToBinding[id] = binding
             } else {
                 mutablePlan[index].status = "conflict"
                 mutablePlan[index].conflictReason = "Already registered by another application."
@@ -592,12 +698,51 @@ final class WindowManagementCoordinator {
         }
     }
 
+    private func allocateHotKeyID() -> UInt32 {
+        let id = nextId
+        nextId &+= 1
+        if nextId == 0 {
+            nextId = 1
+        }
+        return id
+    }
+
     private func unregisterAllHotkeys() {
         for ref in registeredRefs.values {
             UnregisterEventHotKey(ref)
         }
         registeredRefs.removeAll()
         idToAction.removeAll()
+        idToBinding.removeAll()
+        unregisterEscapeHotKeys()
+    }
+
+    private func registerEscapeHotKeys(forCarbonModifiers raw: UInt32) {
+        unregisterEscapeHotKeys()
+        guard handlerRef != nil else { return }
+        for mods in SwitcherLifecycle.escapeModifierCombinations(forCarbonModifiers: raw) {
+            let id = allocateHotKeyID()
+            let hotKeyID = EventHotKeyID(signature: Self.hotkeySignature, id: id)
+            var ref: EventHotKeyRef?
+            let status = RegisterEventHotKey(
+                Self.escapeKeyCode,
+                mods,
+                hotKeyID,
+                GetApplicationEventTarget(),
+                0,
+                &ref
+            )
+            if status == noErr, let ref = ref {
+                escapeHotKeyRefs[id] = ref
+            }
+        }
+    }
+
+    private func unregisterEscapeHotKeys() {
+        for ref in escapeHotKeyRefs.values {
+            UnregisterEventHotKey(ref)
+        }
+        escapeHotKeyRefs.removeAll()
     }
 
     private func installHandlerIfNeeded() {
@@ -621,29 +766,52 @@ final class WindowManagementCoordinator {
         }
     }
 
-    fileprivate func handleHotKey(id: UInt32) {
-        guard let action = idToAction[id] else { return }
+    fileprivate func handleHotKey(id: UInt32) -> Bool {
+        if escapeHotKeyRefs[id] != nil {
+            if Thread.isMainThread {
+                cancelSwitcher()
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.cancelSwitcher()
+                }
+            }
+            return true
+        }
+        guard let action = idToAction[id] else { return false }
+        let binding = idToBinding[id]
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             switch action {
             case "switcher_next":
-                self.advanceSwitcher(reverse: false)
+                self.advanceSwitcher(reverse: false, binding: binding)
             case "switcher_prev":
-                self.advanceSwitcher(reverse: true)
+                self.advanceSwitcher(reverse: true, binding: binding)
             default:
                 if let error = self.performAction(windowId: nil, action: action) {
                     self.presentError(error)
                 }
             }
         }
+        return true
     }
 
-    private func advanceSwitcher(reverse: Bool) {
-        let wasActive = switcherLocalFlagsMonitor != nil || switcherGlobalFlagsMonitor != nil
+    private static func currentSessionFlags() -> NSEvent.ModifierFlags {
+        let cgFlags = CGEventSource.flagsState(.combinedSessionState)
+        var flags: NSEvent.ModifierFlags = []
+        if cgFlags.contains(.maskControl) { flags.insert(.control) }
+        if cgFlags.contains(.maskAlternate) { flags.insert(.option) }
+        if cgFlags.contains(.maskShift) { flags.insert(.shift) }
+        if cgFlags.contains(.maskCommand) { flags.insert(.command) }
+        return flags
+    }
+
+    private func advanceSwitcher(reverse: Bool, binding: HotkeyBinding?) {
+        let wasActive = switcherLifecycle.isActive
         _ = refreshSnapshot()
         if let caps = lastCapabilities,
            caps.operations.first(where: { $0.op == "mru_switcher" })?.status != "supported"
         {
+            cancelSwitcher()
             presentError(caps.setupGuidance)
             return
         }
@@ -656,47 +824,80 @@ final class WindowManagementCoordinator {
             return
         }
         if !wasActive {
-            let flags = NSEvent.modifierFlags.intersection([.option, .control, .command])
-            switcherHoldMask = flags.isEmpty ? .option : flags
-            installSwitcherMonitors()
+            let carbonMods = binding?.modifiers ?? UInt32(optionKey)
+            let liveFlags = Self.currentSessionFlags()
+            switch switcherLifecycle.begin(carbonModifiers: carbonMods, currentFlags: liveFlags) {
+            case .commitImmediately:
+                // User already released the chord modifier before the main-queue
+                // callback ran: activate immediately instead of hanging the HUD.
+                activateSwitcherTarget()
+                return
+            case .open(let generation, _):
+                installSwitcherMonitors(generation: generation, carbonModifiers: carbonMods)
+            }
         }
         hud.show(view: view)
     }
 
-    private func installSwitcherMonitors() {
+    private func installSwitcherMonitors(generation: UInt64, carbonModifiers: UInt32) {
         removeSwitcherMonitors()
+        // Register chorded Escape (e.g. Option+Esc / Option+Shift+Esc) plus bare
+        // Escape only while the HUD is open so Esc cancels even when another app
+        // owns focus. Always keep the passive global keyDown monitor as fallback
+        // for conflicting Escape chords or unexpected modifiers (zero event taps).
+        registerEscapeHotKeys(forCarbonModifiers: carbonModifiers)
         switcherLocalFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
-            self?.checkModifierRelease(event.modifierFlags)
+            self?.handleSwitcherFlagsChanged(generation: generation, flags: event.modifierFlags)
             return event
         }
         switcherGlobalFlagsMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
-            self?.checkModifierRelease(event.modifierFlags)
+            self?.handleSwitcherFlagsChanged(generation: generation, flags: event.modifierFlags)
         }
         switcherLocalKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if event.keyCode == 53 {
-                self?.cancelSwitcher()
+                self?.cancelSwitcher(expectedGeneration: generation)
                 return nil
             }
             return event
         }
+        switcherGlobalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53 {
+                self?.cancelSwitcher(expectedGeneration: generation)
+            }
+        }
+        let timer = Timer(timeInterval: 0.04, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            self.handleSwitcherFlagsChanged(
+                generation: generation,
+                flags: Self.currentSessionFlags()
+            )
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        switcherReleaseTimer = timer
     }
 
     private func removeSwitcherMonitors() {
+        unregisterEscapeHotKeys()
+        switcherReleaseTimer?.invalidate()
+        switcherReleaseTimer = nil
         if let m = switcherLocalFlagsMonitor { NSEvent.removeMonitor(m); switcherLocalFlagsMonitor = nil }
         if let m = switcherGlobalFlagsMonitor { NSEvent.removeMonitor(m); switcherGlobalFlagsMonitor = nil }
         if let m = switcherLocalKeyMonitor { NSEvent.removeMonitor(m); switcherLocalKeyMonitor = nil }
+        if let m = switcherGlobalKeyMonitor { NSEvent.removeMonitor(m); switcherGlobalKeyMonitor = nil }
     }
 
-    private func checkModifierRelease(_ flags: NSEvent.ModifierFlags) {
-        guard !switcherHoldMask.isEmpty else { return }
-        if flags.intersection(switcherHoldMask).isEmpty {
-            commitSwitcherRelease()
-        }
-    }
-
-    private func commitSwitcherRelease() {
+    private func handleSwitcherFlagsChanged(generation: UInt64, flags: NSEvent.ModifierFlags) {
+        let outcome = switcherLifecycle.flagsChanged(
+            generation: generation,
+            currentFlags: flags.intersection(.deviceIndependentFlagsMask)
+        )
+        guard outcome == .commit else { return }
         removeSwitcherMonitors()
         hud.hide()
+        activateSwitcherTarget()
+    }
+
+    private func activateSwitcherTarget() {
         _ = refreshSnapshot()
         guard let res = try? core.wmSwitcher(op: "release"),
               let decision = res.decision
@@ -717,7 +918,12 @@ final class WindowManagementCoordinator {
         }
     }
 
-    private func cancelSwitcher() {
+    func cancelSwitcher(expectedGeneration: UInt64? = nil) {
+        if let expected = expectedGeneration {
+            guard switcherLifecycle.cancel(generation: expected) == .cancel else { return }
+        } else {
+            _ = switcherLifecycle.deactivate()
+        }
         removeSwitcherMonitors()
         hud.hide()
         _ = try? core.wmSwitcher(op: "cancel")
@@ -734,7 +940,10 @@ final class WindowManagementCoordinator {
 }
 
 private let wmHotKeyCallback: EventHandlerUPP = { _, event, userData in
-    guard let event = event, let userData = userData else {
+    guard let event = event,
+          let userData = userData,
+          Int(GetEventKind(event)) == kEventHotKeyPressed
+    else {
         return OSStatus(eventNotHandledErr)
     }
     var hotKeyID = EventHotKeyID()
@@ -749,8 +958,10 @@ private let wmHotKeyCallback: EventHandlerUPP = { _, event, userData in
     )
     guard status == noErr else { return OSStatus(eventNotHandledErr) }
     let coordinator = Unmanaged<WindowManagementCoordinator>.fromOpaque(userData).takeUnretainedValue()
-    coordinator.handleHotKey(id: hotKeyID.id)
-    return noErr
+    guard coordinator.handlesHotKey(signature: hotKeyID.signature, id: hotKeyID.id) else {
+        return OSStatus(eventNotHandledErr)
+    }
+    return coordinator.handleHotKey(id: hotKeyID.id) ? noErr : OSStatus(eventNotHandledErr)
 }
 
 // MARK: - Window Management settings window (opt-in, editable shortcuts)

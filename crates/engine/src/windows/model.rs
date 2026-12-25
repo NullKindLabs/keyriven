@@ -163,10 +163,7 @@ impl WindowInfo {
                 return false;
             }
         }
-        if self_window_ids.iter().any(|own| own == &self.id) {
-            return false;
-        }
-        true
+        !self_window_ids.iter().any(|own| own == &self.id)
     }
 
     pub fn display_title(&self) -> &str {

@@ -41,7 +41,9 @@ fn round_clamped(value: f64) -> i32 {
     if !value.is_finite() {
         return 0;
     }
-    value.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+    value
+        .round()
+        .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
 }
 
 fn add_i32(base: i32, delta: i32) -> i32 {
@@ -624,7 +626,14 @@ mod tests {
         let mut store = RestoreStore::default();
         let w = win("w1", original, "m2");
 
-        let p1 = plan_snap_action(SnapAction::LeftHalf, &w, &[m1.clone(), m2.clone()], false, &mut store).unwrap();
+        let p1 = plan_snap_action(
+            SnapAction::LeftHalf,
+            &w,
+            &[m1.clone(), m2.clone()],
+            false,
+            &mut store,
+        )
+        .unwrap();
         assert!(matches!(p1, WindowCommandPlan::MoveResize { .. }));
         // Subsequent snap must not overwrite the pre-snap frame.
         let w_snapped = win("w1", Rect::new(-1600, 0, 800, 860), "m2");
@@ -639,7 +648,14 @@ mod tests {
 
         // Simulate monitor m2 unplugged: restore clamps safely into m1's work area.
         let w_now = win("w1", Rect::new(0, 32, 960, 1048), "m1");
-        let restored = plan_snap_action(SnapAction::Restore, &w_now, &[m1.clone()], false, &mut store).unwrap();
+        let restored = plan_snap_action(
+            SnapAction::Restore,
+            &w_now,
+            std::slice::from_ref(&m1),
+            false,
+            &mut store,
+        )
+        .unwrap();
         match restored {
             WindowCommandPlan::Restore {
                 target_frame,
@@ -672,7 +688,8 @@ mod tests {
         let m1 = mon("m1", 0, 0, 1920, 1080, Rect::new(0, 0, 1920, 1080), 1.0);
         let w = win("w1", Rect::new(10, 10, 500, 400), "m1");
         let mut store = RestoreStore::default();
-        let err = plan_snap_action(SnapAction::NextMonitor, &w, &[m1], false, &mut store).unwrap_err();
+        let err =
+            plan_snap_action(SnapAction::NextMonitor, &w, &[m1], false, &mut store).unwrap_err();
         assert!(err.contains("Only one monitor"));
     }
 

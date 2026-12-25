@@ -18,7 +18,11 @@ fn main() {
         let mut writer = stdout.lock();
         if let Err(err) = serve_wm_rpc(&mut session, &backend, &mut reader, &mut writer) {
             if err.kind() != io::ErrorKind::BrokenPipe {
-                let _ = writeln!(io::stderr(), "keyriven-engine: wm-rpc I/O error: {}", err.kind());
+                let _ = writeln!(
+                    io::stderr(),
+                    "keyriven-engine: wm-rpc I/O error: {}",
+                    err.kind()
+                );
                 std::process::exit(1);
             }
         }
@@ -26,7 +30,10 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("--wm-action") {
         let Some(action) = args.get(1) else {
-            let _ = writeln!(io::stderr(), "usage: keyriven-engine --wm-action <action> [--window-id <id>]");
+            let _ = writeln!(
+                io::stderr(),
+                "usage: keyriven-engine --wm-action <action> [--window-id <id>]"
+            );
             std::process::exit(2);
         };
         let window_id = args

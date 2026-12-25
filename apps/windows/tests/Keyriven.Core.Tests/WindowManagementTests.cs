@@ -112,4 +112,55 @@ public sealed class WindowManagementTests
             }
         }
     }
+
+    [Fact]
+    public void SwitcherModifierPolicyHandlesCustomChordsAndFastReleases()
+    {
+        var ctrlAltShift = SwitcherModifierPolicy.HoldModifiersForChord("ctrl+alt+shift+tab");
+        Assert.Equal(new SwitcherHoldModifiers(Ctrl: true, Alt: true, Shift: false), ctrlAltShift);
+        // Releasing Shift keeps cycling while Ctrl+Alt remain held.
+        Assert.False(SwitcherModifierPolicy.ShouldCommit(ctrlAltShift, ctrlDown: true, altDown: true, shiftDown: false));
+        // Releasing either Ctrl or Alt commits.
+        Assert.True(SwitcherModifierPolicy.ShouldCommit(ctrlAltShift, ctrlDown: false, altDown: true, shiftDown: false));
+        Assert.True(SwitcherModifierPolicy.ShouldCommit(ctrlAltShift, ctrlDown: true, altDown: false, shiftDown: false));
+        // Fast release before polling commits immediately.
+        Assert.True(SwitcherModifierPolicy.ShouldCommit(ctrlAltShift, ctrlDown: false, altDown: false, shiftDown: false));
+
+        // Ctrl-only custom chord ignores Alt state.
+        var ctrlOnly = SwitcherModifierPolicy.HoldModifiersForChord("ctrl+tab");
+        Assert.Equal(new SwitcherHoldModifiers(Ctrl: true, Alt: false, Shift: false), ctrlOnly);
+        Assert.False(SwitcherModifierPolicy.ShouldCommit(ctrlOnly, ctrlDown: true, altDown: false, shiftDown: false));
+        Assert.True(SwitcherModifierPolicy.ShouldCommit(ctrlOnly, ctrlDown: false, altDown: true, shiftDown: false));
+
+        // Shift-only custom binding tracks Shift instead of defaulting to Alt.
+        var shiftOnly = SwitcherModifierPolicy.HoldModifiersForChord("shift+f12");
+        Assert.Equal(new SwitcherHoldModifiers(Ctrl: false, Alt: false, Shift: true), shiftOnly);
+        Assert.False(SwitcherModifierPolicy.ShouldCommit(shiftOnly, ctrlDown: false, altDown: false, shiftDown: true));
+        Assert.True(SwitcherModifierPolicy.ShouldCommit(shiftOnly, ctrlDown: false, altDown: true, shiftDown: false));
+
+        // Invalid/empty chord commits immediately instead of hanging.
+        var invalid = SwitcherModifierPolicy.HoldModifiersForChord("tab");
+        Assert.True(invalid.IsEmpty);
+        Assert.True(SwitcherModifierPolicy.ShouldCommit(invalid, ctrlDown: true, altDown: true, shiftDown: true));
+
+        // Escape combinations cover held chord, held chord + Shift, and bare Escape.
+        Assert.Equal(
+            new[]
+            {
+                new SwitcherHoldModifiers(Ctrl: true, Alt: true, Shift: false),
+                new SwitcherHoldModifiers(Ctrl: true, Alt: true, Shift: true),
+                new SwitcherHoldModifiers(Ctrl: false, Alt: false, Shift: false),
+            },
+            SwitcherModifierPolicy.EscapeModifierCombinations(ctrlAltShift));
+        Assert.Equal(
+            new[]
+            {
+                new SwitcherHoldModifiers(Ctrl: false, Alt: false, Shift: true),
+                new SwitcherHoldModifiers(Ctrl: false, Alt: false, Shift: false),
+            },
+            SwitcherModifierPolicy.EscapeModifierCombinations(shiftOnly));
+        Assert.Equal(
+            new[] { new SwitcherHoldModifiers(Ctrl: false, Alt: false, Shift: false) },
+            SwitcherModifierPolicy.EscapeModifierCombinations(invalid));
+    }
 }

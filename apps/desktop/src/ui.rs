@@ -141,7 +141,10 @@ Only Ubuntu GNOME is supported for global shortcut setup."
             }
         };
     }
-    if args.iter().any(|a| a == "--wm-switch" || a == "--wm-switch-prev") {
+    if args
+        .iter()
+        .any(|a| a == "--wm-switch" || a == "--wm-switch-prev")
+    {
         let reverse = args.iter().any(|a| a == "--wm-switch-prev");
         return run_wm_switcher_app(program, reverse);
     }
@@ -3705,7 +3708,12 @@ fn open_window_mgmt_settings(st: &Rc<RefCell<Launcher>>) {
         let caps = l.wm.capabilities().ok();
         match l.wm.settings_get() {
             Ok((s, d, diag)) => (caps, s, d, diag),
-            Err(err) => (caps, WmSettings::default(), WmSettings::default(), Some(err)),
+            Err(err) => (
+                caps,
+                WmSettings::default(),
+                WmSettings::default(),
+                Some(err),
+            ),
         }
     };
     let occupied = collect_system_occupied();
@@ -3802,10 +3810,7 @@ fn open_window_mgmt_settings(st: &Rc<RefCell<Launcher>>) {
     let msg_reset = msg_label.clone();
     reset_btn.connect_clicked(move |_| {
         for (action, entry) in &entries_reset {
-            let val = defaults_map
-                .get(action)
-                .map(String::as_str)
-                .unwrap_or("");
+            let val = defaults_map.get(action).map(String::as_str).unwrap_or("");
             entry.set_text(val);
         }
         msg_reset.set_text("Loaded defaults. Click Save & Apply to persist.");
@@ -3883,10 +3888,7 @@ fn open_window_mgmt_settings(st: &Rc<RefCell<Launcher>>) {
     dialog.present();
 }
 
-fn render_switcher_view(
-    container: &gtk4::Box,
-    view: &Result<window_mgmt::WmSwitcherView, String>,
-) {
+fn render_switcher_view(container: &gtk4::Box, view: &Result<window_mgmt::WmSwitcherView, String>) {
     while let Some(child) = container.first_child() {
         container.remove(&child);
     }
@@ -3929,7 +3931,9 @@ fn run_wm_switcher_app(program: String, initial_reverse: bool) -> ExitCode {
     app.connect_activate(move |app| {
         let client = Rc::new(RefCell::new(WmClient::new()));
         let self_pid = std::process::id();
-        let initial = client.borrow_mut().switcher_step(true, initial_reverse, self_pid);
+        let initial = client
+            .borrow_mut()
+            .switcher_step(true, initial_reverse, self_pid);
         let win = gtk4::ApplicationWindow::new(app);
         win.set_title(Some("Keyriven Window Switcher"));
         win.set_decorated(false);
@@ -3988,7 +3992,8 @@ fn run_wm_switcher_app(program: String, initial_reverse: bool) -> ExitCode {
                 key,
                 gdk::Key::Alt_L | gdk::Key::Alt_R | gdk::Key::Control_L | gdk::Key::Control_R
             ) {
-                if let Ok(WmSwitcherDecision { .. }) = c_rel.borrow_mut().switcher_release(self_pid) {
+                if let Ok(WmSwitcherDecision { .. }) = c_rel.borrow_mut().switcher_release(self_pid)
+                {
                     w_rel.close();
                 }
             }

@@ -21,11 +21,11 @@ use geometry::{plan_snap_action, RestoreStore};
 use model::{SnapAction, WindowAction, WindowCommandPlan, WindowSnapshot};
 use mru::{MruTracker, SwitcherDecision, SwitcherSession, SwitcherView};
 use search::{search_windows, window_context_actions, ScoredWindow, WindowContextAction};
+use serde_json::{json, Value};
 use shortcuts::{
     load_window_settings, plan_shortcuts, save_window_settings, settings_path_for,
     OccupiedShortcut, PlatformKind, WindowSettings,
 };
-use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -280,9 +280,7 @@ impl LinuxBackend {
             #[cfg(target_os = "linux")]
             Self::X11(adapter) => adapter.snapshot(),
             Self::GnomeWayland(adapter) => adapter.snapshot(),
-            Self::Unsupported(desktop) => {
-                Err(capabilities::linux_wayland_generic(desktop).summary)
-            }
+            Self::Unsupported(desktop) => Err(capabilities::linux_wayland_generic(desktop).summary),
         }
     }
 
@@ -291,9 +289,7 @@ impl LinuxBackend {
             #[cfg(target_os = "linux")]
             Self::X11(adapter) => adapter.apply_plan(plan),
             Self::GnomeWayland(adapter) => adapter.apply_plan(plan),
-            Self::Unsupported(desktop) => {
-                Err(capabilities::linux_wayland_generic(desktop).summary)
-            }
+            Self::Unsupported(desktop) => Err(capabilities::linux_wayland_generic(desktop).summary),
         }
     }
 }
@@ -385,11 +381,8 @@ pub fn handle_wm_rpc_line(
                             .collect();
                     }
                     session.set_snapshot(snap);
-                    let windows: Vec<model::WindowInfo> = session
-                        .ordered_windows(true)
-                        .into_iter()
-                        .cloned()
-                        .collect();
+                    let windows: Vec<model::WindowInfo> =
+                        session.ordered_windows(true).into_iter().cloned().collect();
                     json!({
                         "ok": true,
                         "capabilities": caps,
@@ -406,10 +399,7 @@ pub fn handle_wm_rpc_line(
         }
         "search" => {
             let query = req.get("query").and_then(Value::as_str).unwrap_or("");
-            let limit = req
-                .get("maxResults")
-                .and_then(Value::as_u64)
-                .unwrap_or(8) as usize;
+            let limit = req.get("maxResults").and_then(Value::as_u64).unwrap_or(8) as usize;
             let results = session.search(query, limit);
             json!({"ok": true, "results": results})
         }
@@ -619,7 +609,9 @@ mod tests {
         assert!(!disk.contains("Firefox"));
 
         // Self target is rejected.
-        assert!(session.plan_action(Some("self"), WindowAction::Focus).is_err());
+        assert!(session
+            .plan_action(Some("self"), WindowAction::Focus)
+            .is_err());
         // Search finds window by title/app without returning self.
         let found = session.search("secret", 6);
         assert_eq!(found.len(), 1);
@@ -645,7 +637,11 @@ mod tests {
         assert_eq!(plan["ok"], true);
         assert!(plan["shortcuts"].as_array().unwrap().len() >= 10);
 
-        let bad = handle_wm_rpc_line(&mut session, &backend, r#"{"op":"action","action":"snap_left"}"#);
+        let bad = handle_wm_rpc_line(
+            &mut session,
+            &backend,
+            r#"{"op":"action","action":"snap_left"}"#,
+        );
         assert_eq!(bad["ok"], false);
     }
 }

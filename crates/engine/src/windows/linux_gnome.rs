@@ -135,20 +135,24 @@ impl<R: GdbusRunner> GnomeWaylandAdapter<R> {
 
     pub fn apply_plan(&self, plan: &WindowCommandPlan) -> Result<(), String> {
         match plan {
-            WindowCommandPlan::Focus { window_id } => self.call_bool("FocusWindow", &[window_id.clone()]),
-            WindowCommandPlan::Minimize { window_id } => {
-                self.call_bool("MinimizeWindow", &[window_id.clone()])
+            WindowCommandPlan::Focus { window_id } => {
+                self.call_bool("FocusWindow", std::slice::from_ref(window_id))
             }
-            WindowCommandPlan::Close { window_id } => self.call_bool("CloseWindow", &[window_id.clone()]),
+            WindowCommandPlan::Minimize { window_id } => {
+                self.call_bool("MinimizeWindow", std::slice::from_ref(window_id))
+            }
+            WindowCommandPlan::Close { window_id } => {
+                self.call_bool("CloseWindow", std::slice::from_ref(window_id))
+            }
             WindowCommandPlan::Maximize {
                 window_id,
                 unminimize,
                 ..
             } => {
                 if *unminimize {
-                    let _ = self.call_bool("FocusWindow", &[window_id.clone()]);
+                    let _ = self.call_bool("FocusWindow", std::slice::from_ref(window_id));
                 }
-                self.call_bool("MaximizeWindow", &[window_id.clone()])
+                self.call_bool("MaximizeWindow", std::slice::from_ref(window_id))
             }
             WindowCommandPlan::MoveResize {
                 window_id,
@@ -165,10 +169,10 @@ impl<R: GdbusRunner> GnomeWaylandAdapter<R> {
                 ..
             } => {
                 if *unminimize {
-                    let _ = self.call_bool("FocusWindow", &[window_id.clone()]);
+                    let _ = self.call_bool("FocusWindow", std::slice::from_ref(window_id));
                 }
                 if *unmaximize {
-                    let _ = self.call_bool("UnmaximizeWindow", &[window_id.clone()]);
+                    let _ = self.call_bool("UnmaximizeWindow", std::slice::from_ref(window_id));
                 }
                 self.call_bool(
                     "MoveResizeWindow",
@@ -188,7 +192,9 @@ impl<R: GdbusRunner> GnomeWaylandAdapter<R> {
         let out = self.runner.call(method, args)?;
         match parse_gdbus_bool(&out) {
             Some(true) => Ok(()),
-            Some(false) => Err("Target window is no longer available or refused the operation.".to_string()),
+            Some(false) => {
+                Err("Target window is no longer available or refused the operation.".to_string())
+            }
             None => Err(format!("Malformed {method} response from GNOME bridge.")),
         }
     }
@@ -208,7 +214,9 @@ mod tests {
 
     impl GdbusRunner for MockGdbus {
         fn call(&self, method: &str, args: &[String]) -> Result<String, String> {
-            self.calls.borrow_mut().push((method.to_string(), args.to_vec()));
+            self.calls
+                .borrow_mut()
+                .push((method.to_string(), args.to_vec()));
             self.responses.borrow_mut().remove(0)
         }
     }

@@ -173,8 +173,9 @@ impl WmClient {
             }
             self.shutdown();
         }
-        let bin = resolve_engine_path()
-            .ok_or_else(|| "keyriven-engine binary not found; window management unavailable.".to_string())?;
+        let bin = resolve_engine_path().ok_or_else(|| {
+            "keyriven-engine binary not found; window management unavailable.".to_string()
+        })?;
         let mut child = Command::new(bin)
             .arg("--wm-rpc")
             .stdin(Stdio::piped())
@@ -273,7 +274,10 @@ impl WmClient {
             .map_err(|_| "Invalid shortcut plan.".to_string())
     }
 
-    pub fn snapshot(&mut self, self_pid: u32) -> Result<(Vec<WmWindow>, WmCapabilityReport), String> {
+    pub fn snapshot(
+        &mut self,
+        self_pid: u32,
+    ) -> Result<(Vec<WmWindow>, WmCapabilityReport), String> {
         let resp = self.call(json!({"op": "snapshot", "selfPid": self_pid}))?;
         let caps: WmCapabilityReport = serde_json::from_value(resp["capabilities"].clone())
             .map_err(|_| "Invalid capability report.".to_string())?;
@@ -285,7 +289,12 @@ impl WmClient {
         Ok((windows, caps))
     }
 
-    pub fn action(&mut self, window_id: Option<&str>, action: &str, self_pid: u32) -> Result<(), String> {
+    pub fn action(
+        &mut self,
+        window_id: Option<&str>,
+        action: &str,
+        self_pid: u32,
+    ) -> Result<(), String> {
         let resp = self.call(json!({
             "op": "action",
             "windowId": window_id,
@@ -305,7 +314,11 @@ impl WmClient {
         reverse: bool,
         self_pid: u32,
     ) -> Result<WmSwitcherView, String> {
-        let op = if begin { "switcher_begin" } else { "switcher_step" };
+        let op = if begin {
+            "switcher_begin"
+        } else {
+            "switcher_step"
+        };
         let resp = self.call(json!({"op": op, "reverse": reverse, "selfPid": self_pid}))?;
         if resp.get("ok").and_then(Value::as_bool) != Some(true) {
             return Err(resp_err(&resp, "Window switcher unavailable."));
@@ -456,8 +469,7 @@ pub fn sync_gnome_wm_shortcuts<R: GSettingsRunner>(
     // Remove only Keyriven-owned wm paths that are no longer desired.
     let mut kept = Vec::with_capacity(paths.len());
     for path in paths.drain(..) {
-        if path.starts_with(GNOME_WM_PATH_PREFIX)
-            && !desired_paths.iter().any(|(d, _)| d == &path)
+        if path.starts_with(GNOME_WM_PATH_PREFIX) && !desired_paths.iter().any(|(d, _)| d == &path)
         {
             let schema = format!("{CUSTOM_KEYBINDING_SCHEMA_PREFIX}{path}");
             let name = runner

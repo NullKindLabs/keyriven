@@ -82,7 +82,14 @@ pub fn macos(accessibility_granted: bool) -> CapabilityReport {
                     .to_string(),
             operations: ALL_OPERATIONS
                 .iter()
-                .map(|name| op(name, OperationStatus::Supported, "Supported via Accessibility and Carbon hotkeys.", ""))
+                .map(|name| {
+                    op(
+                        name,
+                        OperationStatus::Supported,
+                        "Supported via Accessibility and Carbon hotkeys.",
+                        "",
+                    )
+                })
                 .collect(),
         }
     } else {
@@ -194,11 +201,19 @@ pub fn linux_x11(display_available: bool, ewmh_supported: bool) -> CapabilityRep
         desktop: "X11".to_string(),
         backend: "x11-ewmh".to_string(),
         summary: "Window management is available via X11 EWMH and RandR.".to_string(),
-        setup_guidance: "Shortcuts are opt-in and never overwrite GNOME or desktop-reserved bindings."
-            .to_string(),
+        setup_guidance:
+            "Shortcuts are opt-in and never overwrite GNOME or desktop-reserved bindings."
+                .to_string(),
         operations: ALL_OPERATIONS
             .iter()
-            .map(|name| op(name, OperationStatus::Supported, "Supported via X11 EWMH/RandR.", ""))
+            .map(|name| {
+                op(
+                    name,
+                    OperationStatus::Supported,
+                    "Supported via X11 EWMH/RandR.",
+                    "",
+                )
+            })
             .collect(),
     }
 }
@@ -320,7 +335,10 @@ pub fn linux_wayland_generic(desktop: &str) -> CapabilityReport {
 pub fn desktop_is_gnome(desktop: &str) -> bool {
     desktop.split(':').any(|part| {
         let p = part.trim().to_ascii_lowercase();
-        matches!(p.as_str(), "gnome" | "ubuntu" | "gnome-classic" | "gnome-wayland")
+        matches!(
+            p.as_str(),
+            "gnome" | "ubuntu" | "gnome-classic" | "gnome-wayland"
+        )
     })
 }
 
@@ -331,7 +349,8 @@ pub fn detect_linux_platform(
     x11_display: &str,
     desktop: &str,
 ) -> PlatformKind {
-    let is_wayland = session_type.eq_ignore_ascii_case("wayland") || !wayland_display.trim().is_empty();
+    let is_wayland =
+        session_type.eq_ignore_ascii_case("wayland") || !wayland_display.trim().is_empty();
     if is_wayland {
         if desktop_is_gnome(desktop) {
             PlatformKind::LinuxWaylandGnome
@@ -362,7 +381,10 @@ mod tests {
         );
 
         let mac_ok = macos(true);
-        assert!(mac_ok.operations.iter().all(|o| o.status == OperationStatus::Supported));
+        assert!(mac_ok
+            .operations
+            .iter()
+            .all(|o| o.status == OperationStatus::Supported));
 
         let win = windows();
         assert!(win.is_supported("next_monitor"));

@@ -28,7 +28,10 @@ pub fn parse_xrandr_monitors(output: &str, default_scale: f64) -> Vec<MonitorInf
         }
         let id = tokens[0].to_string();
         let primary = tokens.get(2).is_some_and(|t| *t == "primary");
-        let geom_token = tokens.iter().skip(2).find_map(|tok| parse_xrandr_geometry(tok));
+        let geom_token = tokens
+            .iter()
+            .skip(2)
+            .find_map(|tok| parse_xrandr_geometry(tok));
         let Some(frame) = geom_token else {
             continue;
         };
@@ -81,13 +84,12 @@ fn parse_signed_xy(coords: &str) -> Option<(i32, i32)> {
 
 /// Parse `_NET_WORKAREA` cardinals (`[x, y, w, h]` repeated per desktop) and
 /// intersect the active desktop's work area into each monitor's `work_area`.
-pub fn apply_net_workarea(
-    monitors: &mut [MonitorInfo],
-    workareas: &[u32],
-    current_desktop: usize,
-) {
+pub fn apply_net_workarea(monitors: &mut [MonitorInfo], workareas: &[u32], current_desktop: usize) {
     let base = current_desktop.saturating_mul(4);
-    let Some(slice) = workareas.get(base..base + 4).or_else(|| workareas.get(0..4)) else {
+    let Some(slice) = workareas
+        .get(base..base + 4)
+        .or_else(|| workareas.get(0..4))
+    else {
         return;
     };
     let global = Rect::new(
@@ -220,7 +222,11 @@ pub fn parse_gdbus_ping(output: &str) -> Option<(bool, String)> {
 pub fn parse_gdbus_string(output: &str) -> Option<String> {
     let trimmed = output.trim();
     let inner = trimmed.strip_prefix('(')?.strip_suffix(')')?;
-    let raw = inner.trim().strip_suffix(',').unwrap_or(inner.trim()).trim();
+    let raw = inner
+        .trim()
+        .strip_suffix(',')
+        .unwrap_or(inner.trim())
+        .trim();
     unquote_gvariant_string(raw)
 }
 
@@ -312,7 +318,10 @@ DP-2 disconnected (normal left inverted right x axis y axis)
         let client = ext.inset_to_client(outer);
         assert_eq!(client, Rect::new(102, 80, 796, 566));
         assert_eq!(ext.expand_from_client(client), outer);
-        assert_eq!(parse_wm_class(b"gnome-terminal\0Gnome-terminal\0"), "Gnome-terminal");
+        assert_eq!(
+            parse_wm_class(b"gnome-terminal\0Gnome-terminal\0"),
+            "Gnome-terminal"
+        );
         assert_eq!(parse_wm_class(b"xterm\0"), "xterm");
     }
 
@@ -320,7 +329,10 @@ DP-2 disconnected (normal left inverted right x axis y axis)
     fn parses_gdbus_replies_cleanly() {
         assert_eq!(parse_gdbus_bool("(true,)"), Some(true));
         assert_eq!(parse_gdbus_bool("(false,)"), Some(false));
-        assert_eq!(parse_gdbus_ping("(true, '0.1.0')"), Some((true, "0.1.0".to_string())));
+        assert_eq!(
+            parse_gdbus_ping("(true, '0.1.0')"),
+            Some((true, "0.1.0".to_string()))
+        );
         assert_eq!(
             parse_gdbus_string(r#"('{"windows":[{"title":"It\'s ok"}]}',)"#),
             Some(r#"{"windows":[{"title":"It's ok"}]}"#.to_string())

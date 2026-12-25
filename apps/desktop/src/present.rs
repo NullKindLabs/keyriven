@@ -919,21 +919,66 @@ pub fn context_actions(
             label: "Open",
         }],
         RowKind::Window { .. } => vec![
-            ContextAction { id: "focus_window", label: "Focus window" },
-            ContextAction { id: "minimize_window", label: "Minimize window" },
-            ContextAction { id: "close_window", label: "Close window" },
-            ContextAction { id: "snap_left", label: "Snap left half" },
-            ContextAction { id: "snap_right", label: "Snap right half" },
-            ContextAction { id: "snap_top", label: "Snap top half" },
-            ContextAction { id: "snap_bottom", label: "Snap bottom half" },
-            ContextAction { id: "snap_top_left", label: "Snap top-left quarter" },
-            ContextAction { id: "snap_top_right", label: "Snap top-right quarter" },
-            ContextAction { id: "snap_bottom_left", label: "Snap bottom-left quarter" },
-            ContextAction { id: "snap_bottom_right", label: "Snap bottom-right quarter" },
-            ContextAction { id: "maximize", label: "Maximize" },
-            ContextAction { id: "center", label: "Center" },
-            ContextAction { id: "restore", label: "Restore" },
-            ContextAction { id: "next_monitor", label: "Move to next monitor" },
+            ContextAction {
+                id: "focus_window",
+                label: "Focus window",
+            },
+            ContextAction {
+                id: "minimize_window",
+                label: "Minimize window",
+            },
+            ContextAction {
+                id: "close_window",
+                label: "Close window",
+            },
+            ContextAction {
+                id: "snap_left",
+                label: "Snap left half",
+            },
+            ContextAction {
+                id: "snap_right",
+                label: "Snap right half",
+            },
+            ContextAction {
+                id: "snap_top",
+                label: "Snap top half",
+            },
+            ContextAction {
+                id: "snap_bottom",
+                label: "Snap bottom half",
+            },
+            ContextAction {
+                id: "snap_top_left",
+                label: "Snap top-left quarter",
+            },
+            ContextAction {
+                id: "snap_top_right",
+                label: "Snap top-right quarter",
+            },
+            ContextAction {
+                id: "snap_bottom_left",
+                label: "Snap bottom-left quarter",
+            },
+            ContextAction {
+                id: "snap_bottom_right",
+                label: "Snap bottom-right quarter",
+            },
+            ContextAction {
+                id: "maximize",
+                label: "Maximize",
+            },
+            ContextAction {
+                id: "center",
+                label: "Center",
+            },
+            ContextAction {
+                id: "restore",
+                label: "Restore",
+            },
+            ContextAction {
+                id: "next_monitor",
+                label: "Move to next monitor",
+            },
         ],
         RowKind::Engine(item) => match item.action {
             Action::Copy => vec![ContextAction {

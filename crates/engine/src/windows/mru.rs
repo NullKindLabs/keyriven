@@ -292,7 +292,14 @@ mod tests {
     use super::*;
     use crate::windows::model::Rect;
 
-    fn make_win(id: &str, app: &str, title: &str, pid: u32, active: bool, is_self: bool) -> WindowInfo {
+    fn make_win(
+        id: &str,
+        app: &str,
+        title: &str,
+        pid: u32,
+        active: bool,
+        is_self: bool,
+    ) -> WindowInfo {
         WindowInfo {
             id: id.to_string(),
             pid: Some(pid),

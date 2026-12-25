@@ -638,7 +638,9 @@ impl LauncherSession {
         ranked.extend(self.rank_commands(query, now, limit));
         if self.wm.settings().enabled {
             for item in self.wm.search(query, limit) {
-                ranked.push(RankedResult::normal(self.window_result(&item.window, item.score)));
+                ranked.push(RankedResult::normal(
+                    self.window_result(&item.window, item.score),
+                ));
             }
         }
         if files_ready {

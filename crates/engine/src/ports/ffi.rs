@@ -766,7 +766,8 @@ pub unsafe extern "C" fn keyriven_core_wm_settings_set(
         Ok(serde_json::json!({"ok": true, "settings": saved}))
     }));
     ok_or_error_json(
-        outcome.unwrap_or_else(|_| Err("Window-management settings could not be saved".to_string())),
+        outcome
+            .unwrap_or_else(|_| Err("Window-management settings could not be saved".to_string())),
     )
 }
 
@@ -960,19 +961,27 @@ pub unsafe extern "C" fn keyriven_core_wm_switcher(
         }
         let text = cstr_to_string(request_json)
             .ok_or_else(|| "Invalid switcher request JSON".to_string())?;
-        let v: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|_| "Invalid switcher request JSON".to_string())?;
+        let v: serde_json::Value =
+            serde_json::from_str(&text).map_err(|_| "Invalid switcher request JSON".to_string())?;
         let op = v.get("op").and_then(|s| s.as_str()).unwrap_or("");
         let reverse = v.get("reverse").and_then(|b| b.as_bool()).unwrap_or(false);
         // SAFETY: non-null core from keyriven_core_new; access serialized.
         let core = unsafe { &*core };
         let mut session = lock_session(core);
         match op {
-            "begin" => Ok(serde_json::json!({"ok": true, "view": session.wm_mut().switcher_begin(reverse)})),
-            "step" => Ok(serde_json::json!({"ok": true, "view": session.wm_mut().switcher_step(reverse)})),
+            "begin" => Ok(
+                serde_json::json!({"ok": true, "view": session.wm_mut().switcher_begin(reverse)}),
+            ),
+            "step" => {
+                Ok(serde_json::json!({"ok": true, "view": session.wm_mut().switcher_step(reverse)}))
+            }
             "sync" => Ok(serde_json::json!({"ok": true, "view": session.wm_mut().switcher_sync()})),
-            "release" => Ok(serde_json::json!({"ok": true, "decision": session.wm_mut().switcher_release()})),
-            "cancel" => Ok(serde_json::json!({"ok": true, "decision": session.wm_mut().switcher_cancel()})),
+            "release" => {
+                Ok(serde_json::json!({"ok": true, "decision": session.wm_mut().switcher_release()}))
+            }
+            "cancel" => {
+                Ok(serde_json::json!({"ok": true, "decision": session.wm_mut().switcher_cancel()}))
+            }
             _ => Err(format!("Unknown switcher operation '{op}'.")),
         }
     }));
@@ -1396,14 +1405,19 @@ mod tests {
         assert!(!core.is_null());
 
         let platform_req = c(r#"{"platform":"macos","accessibilityGranted":true}"#);
-        let caps = owned_value(unsafe { keyriven_core_wm_capabilities(core, platform_req.as_ptr()) });
+        let caps =
+            owned_value(unsafe { keyriven_core_wm_capabilities(core, platform_req.as_ptr()) });
         assert_eq!(caps["ok"], true);
         assert_eq!(caps["capabilities"]["platform"], "macos");
 
-        let get_res = owned_value(unsafe { keyriven_core_wm_settings_get(core, platform_req.as_ptr()) });
+        let get_res =
+            owned_value(unsafe { keyriven_core_wm_settings_get(core, platform_req.as_ptr()) });
         assert_eq!(get_res["ok"], true);
         assert_eq!(get_res["settings"]["enabled"], false);
-        assert_eq!(get_res["settings"]["shortcuts"]["switcher_next"], "option+tab");
+        assert_eq!(
+            get_res["settings"]["shortcuts"]["switcher_next"],
+            "option+tab"
+        );
 
         let set_req = c(&json!({
             "enabled": true,
@@ -1444,7 +1458,8 @@ mod tests {
         assert_eq!(search_win["results"][0]["value"], "w1");
 
         let plan_req = c(r#"{"windowId":"w1","action":"snap_left"}"#);
-        let plan_res = owned_value(unsafe { keyriven_core_wm_plan_action(core, plan_req.as_ptr()) });
+        let plan_res =
+            owned_value(unsafe { keyriven_core_wm_plan_action(core, plan_req.as_ptr()) });
         assert_eq!(plan_res["ok"], true);
         assert_eq!(plan_res["plan"]["targetFrame"]["width"], 720);
 
@@ -1458,11 +1473,13 @@ mod tests {
         assert_eq!(sw_rel["decision"]["windowId"], "w2");
 
         let ctx_id = c("w1");
-        let ctx_res = owned_value(unsafe { keyriven_core_wm_context_actions(core, ctx_id.as_ptr()) });
+        let ctx_res =
+            owned_value(unsafe { keyriven_core_wm_context_actions(core, ctx_id.as_ptr()) });
         assert_eq!(ctx_res["ok"], true);
         assert!(ctx_res["actions"].as_array().unwrap().len() >= 10);
 
-        let wm_disk = std::fs::read_to_string(usage.with_file_name("window-management.json")).unwrap();
+        let wm_disk =
+            std::fs::read_to_string(usage.with_file_name("window-management.json")).unwrap();
         assert!(!wm_disk.contains("Private Tab Title"));
         assert!(!wm_disk.contains("Safari"));
 

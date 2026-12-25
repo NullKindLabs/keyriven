@@ -74,7 +74,10 @@ fn wm_rpc_serves_capabilities_settings_and_conflict_plans_without_touching_host(
     }));
     assert_eq!(planned["ok"], true);
     let list = planned["shortcuts"].as_array().unwrap();
-    let sw_next = list.iter().find(|i| i["action"] == "switcher_next").unwrap();
+    let sw_next = list
+        .iter()
+        .find(|i| i["action"] == "switcher_next")
+        .unwrap();
     assert_eq!(sw_next["status"], "conflict");
     let snap_left = list.iter().find(|i| i["action"] == "snap_left").unwrap();
     assert_eq!(snap_left["status"], "conflict");

@@ -440,22 +440,25 @@ public sealed class WindowSwitcherWindow : Window
 public sealed class WindowManagementCoordinator : IDisposable
 {
     private const int HotkeyBaseId = 0x5700;
+    private const int EscapeHotkeyBaseId = 0x57FD;
     private const int VkMenu = 0x12;
     private const int VkControl = 0x11;
+    private const int VkShift = 0x10;
     private const int VkEscape = 0x1B;
 
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vKey);
 
     private readonly KeyrivenCoreBridge _core;
     private readonly Win32WindowAdapter _adapter = new();
-    private readonly Dictionary<int, string> _hotkeyActions = new();
+    private readonly Dictionary<int, (string Action, string Binding)> _hotkeyActions = new();
     private IntPtr _hwnd;
     private HwndSource? _source;
     private WindowSwitcherWindow? _hud;
     private DispatcherTimer? _releaseTimer;
     private bool _switcherActive;
-    private bool _holdAlt;
-    private bool _holdCtrl;
+    private readonly List<int> _escapeHotkeyIds = new();
+    private long _switcherGeneration;
+    private SwitcherHoldModifiers _switcherHold;
     private string? _launcherHotkeyToken;
 
     public List<CorePlannedShortcut> LastPlan { get; private set; } = new();
@@ -523,7 +526,7 @@ public sealed class WindowManagementCoordinator : IDisposable
                 }
                 if (NativeMethods.RegisterHotKey(_hwnd, nextId, mods | NativeMethods.ModNoRepeat, vk))
                 {
-                    _hotkeyActions[nextId] = item.Action;
+                    _hotkeyActions[nextId] = (item.Action, item.Binding);
                     nextId++;
                 }
                 else
@@ -550,26 +553,41 @@ public sealed class WindowManagementCoordinator : IDisposable
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        if (msg == NativeMethods.WmHotkey && _hotkeyActions.TryGetValue(wParam.ToInt32(), out var action))
+        if (msg == NativeMethods.WmHotkey)
         {
-            handled = true;
-            if (action is "switcher_next" or "switcher_prev")
+            var id = wParam.ToInt32();
+            if (_escapeHotkeyIds.Contains(id) && _switcherActive)
             {
-                AdvanceSwitcher(action == "switcher_prev");
+                handled = true;
+                CancelSwitcher();
+                return IntPtr.Zero;
             }
-            else
+            if (_hotkeyActions.TryGetValue(id, out var entry))
             {
-                var error = PerformAction(null, action);
-                if (!string.IsNullOrEmpty(error))
+                handled = true;
+                if (entry.Action is "switcher_next" or "switcher_prev")
                 {
-                    MessageBox.Show(error, "Window Management", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    AdvanceSwitcher(entry.Action == "switcher_prev", entry.Binding);
+                }
+                else
+                {
+                    var error = PerformAction(null, entry.Action);
+                    if (!string.IsNullOrEmpty(error))
+                    {
+                        MessageBox.Show(error, "Window Management", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    }
                 }
             }
         }
         return IntPtr.Zero;
     }
 
-    private void AdvanceSwitcher(bool reverse)
+    private static (bool Ctrl, bool Alt, bool Shift) ReadModifierState() => (
+        (GetAsyncKeyState(VkControl) & 0x8000) != 0,
+        (GetAsyncKeyState(VkMenu) & 0x8000) != 0,
+        (GetAsyncKeyState(VkShift) & 0x8000) != 0);
+
+    private void AdvanceSwitcher(bool reverse, string binding)
     {
         RefreshSnapshot();
         var op = _switcherActive ? "step" : "begin";
@@ -581,15 +599,21 @@ public sealed class WindowManagementCoordinator : IDisposable
         }
         if (!_switcherActive)
         {
-            _switcherActive = true;
-            _holdAlt = (GetAsyncKeyState(VkMenu) & 0x8000) != 0;
-            _holdCtrl = (GetAsyncKeyState(VkControl) & 0x8000) != 0;
-            if (!_holdAlt && !_holdCtrl)
+            var hold = SwitcherModifierPolicy.HoldModifiersForChord(binding);
+            var (ctrlDown, altDown, shiftDown) = ReadModifierState();
+            if (SwitcherModifierPolicy.ShouldCommit(hold, ctrlDown, altDown, shiftDown))
             {
-                _holdAlt = true;
+                // Fast tap-and-release before AdvanceSwitcher ran: activate immediately
+                // instead of opening a stuck HUD.
+                CommitSwitcherRelease();
+                return;
             }
+            _switcherActive = true;
+            _switcherGeneration++;
+            _switcherHold = hold;
+            RegisterEscapeHotkeys(hold);
             _hud ??= new WindowSwitcherWindow();
-            StartReleaseTimer();
+            StartReleaseTimer(_switcherGeneration);
         }
         _hud?.UpdateView(view);
         if (_hud is not null && !_hud.IsVisible)
@@ -598,13 +622,13 @@ public sealed class WindowManagementCoordinator : IDisposable
         }
     }
 
-    private void StartReleaseTimer()
+    private void StartReleaseTimer(long generation)
     {
         _releaseTimer?.Stop();
         _releaseTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(25) };
         _releaseTimer.Tick += (_, _) =>
         {
-            if (!_switcherActive)
+            if (!_switcherActive || generation != _switcherGeneration)
             {
                 _releaseTimer?.Stop();
                 return;
@@ -614,9 +638,8 @@ public sealed class WindowManagementCoordinator : IDisposable
                 CancelSwitcher();
                 return;
             }
-            var altHeld = (GetAsyncKeyState(VkMenu) & 0x8000) != 0;
-            var ctrlHeld = (GetAsyncKeyState(VkControl) & 0x8000) != 0;
-            if ((_holdAlt && !altHeld) || (_holdCtrl && !ctrlHeld))
+            var (ctrlDown, altDown, shiftDown) = ReadModifierState();
+            if (SwitcherModifierPolicy.ShouldCommit(_switcherHold, ctrlDown, altDown, shiftDown))
             {
                 CommitSwitcherRelease();
             }
@@ -645,9 +668,47 @@ public sealed class WindowManagementCoordinator : IDisposable
         _ = _core.WmSwitcher("cancel");
     }
 
+    private void RegisterEscapeHotkeys(SwitcherHoldModifiers hold)
+    {
+        UnregisterEscapeHotkeys();
+        if (_hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+        var combos = SwitcherModifierPolicy.EscapeModifierCombinations(hold);
+        for (var i = 0; i < combos.Length; i++)
+        {
+            var combo = combos[i];
+            uint mods = NativeMethods.ModNoRepeat;
+            if (combo.Ctrl) mods |= NativeMethods.ModControl;
+            if (combo.Alt) mods |= NativeMethods.ModAlt;
+            if (combo.Shift) mods |= NativeMethods.ModShift;
+            var id = EscapeHotkeyBaseId + i;
+            if (NativeMethods.RegisterHotKey(_hwnd, id, mods, VkEscape))
+            {
+                _escapeHotkeyIds.Add(id);
+            }
+        }
+    }
+
+    private void UnregisterEscapeHotkeys()
+    {
+        if (_hwnd != IntPtr.Zero)
+        {
+            foreach (var id in _escapeHotkeyIds)
+            {
+                NativeMethods.UnregisterHotKey(_hwnd, id);
+            }
+        }
+        _escapeHotkeyIds.Clear();
+    }
+
     private void StopSwitcherUi()
     {
         _switcherActive = false;
+        _switcherGeneration++;
+        _switcherHold = default;
+        UnregisterEscapeHotkeys();
         _releaseTimer?.Stop();
         _releaseTimer = null;
         _hud?.Hide();

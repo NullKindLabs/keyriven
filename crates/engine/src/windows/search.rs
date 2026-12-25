@@ -181,7 +181,13 @@ pub fn window_context_actions(
         SnapAction::BottomLeftQuarter,
         SnapAction::BottomRightQuarter,
     ] {
-        push(&mut actions, snap.id(), snap.label(), "move_resize", resize_disabled);
+        push(
+            &mut actions,
+            snap.id(),
+            snap.label(),
+            "move_resize",
+            resize_disabled,
+        );
     }
     push(
         &mut actions,
@@ -258,7 +264,9 @@ mod tests {
 
         let bare = search_windows("", &refs, 6);
         assert_eq!(
-            bare.iter().map(|r| r.window.id.as_str()).collect::<Vec<_>>(),
+            bare.iter()
+                .map(|r| r.window.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["1", "2", "3"]
         );
 
@@ -284,8 +292,26 @@ mod tests {
 
         let ok_caps = capabilities::windows();
         let ok_actions = window_context_actions(Some(&ok_caps), &w, 1, false);
-        assert!(ok_actions.iter().find(|a| a.id == "focus_window").unwrap().enabled);
-        assert!(!ok_actions.iter().find(|a| a.id == "next_monitor").unwrap().enabled);
-        assert!(!ok_actions.iter().find(|a| a.id == "restore").unwrap().enabled);
+        assert!(
+            ok_actions
+                .iter()
+                .find(|a| a.id == "focus_window")
+                .unwrap()
+                .enabled
+        );
+        assert!(
+            !ok_actions
+                .iter()
+                .find(|a| a.id == "next_monitor")
+                .unwrap()
+                .enabled
+        );
+        assert!(
+            !ok_actions
+                .iter()
+                .find(|a| a.id == "restore")
+                .unwrap()
+                .enabled
+        );
     }
 }
