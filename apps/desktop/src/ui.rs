@@ -33,6 +33,10 @@ use crate::shortcut::{Chord, ConflictState, ProcessGSettings, SetupOutcome};
 use crate::snippets::{parse_snippet_line, snippet_to_line, today_date};
 use crate::theme::{self, PaletteMode};
 use crate::usage::{load_usage, save_usage, UsageStore};
+use crate::window_mgmt::{
+    self, collect_system_occupied, sync_gnome_wm_shortcuts, WmClient, WmSettings,
+    WmSwitcherDecision, WmWindow,
+};
 use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
@@ -94,6 +98,10 @@ struct Launcher {
     help_open: bool,
     session: SessionContext,
     executable: Executable,
+    wm: WmClient,
+    wm_enabled: bool,
+    wm_windows: Vec<WmWindow>,
+    wm_notice: Option<String>,
 }
 
 pub fn run() -> ExitCode {
@@ -102,15 +110,43 @@ pub fn run() -> ExitCode {
     let args: Vec<String> = raw_args.collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Usage: keyriven [--autostart|--hidden]\n\n\
+            "Usage: keyriven [--autostart|--hidden|--wm-switch|--wm-switch-prev|--wm-action <action>]\n\n\
 Keyriven keyboard-first launcher. On the first normal Ubuntu GNOME launch it\n\
 configures a free global toggle shortcut and login autostart. Use Settings\n\
-(Ctrl+,) to change the shortcut or opt out of starting on login.\n\n\
---autostart, --hidden  Start hidden for the login autostart entry (no setup)\n\
+(Ctrl+,) to change the shortcut, opt out of starting on login, or enable\n\
+optional window management.\n\n\
+--autostart, --hidden     Start hidden for the login autostart entry (no setup)\n\
+--wm-action <action>      Run one window action (focus/minimize/close/snap_*/maximize/center/restore/next_monitor)\n\
+--wm-switch               Open the opt-in MRU window switcher\n\
+--wm-switch-prev          Open the opt-in MRU window switcher in reverse\n\
 Environment: KEYRIVEN_SKIP_FIRST_RUN_SETUP=1 disables automatic setup.\n\
 Only Ubuntu GNOME is supported for global shortcut setup."
         );
         return ExitCode::SUCCESS;
+    }
+    if let Some(idx) = args.iter().position(|a| a == "--wm-action") {
+        let Some(action) = args.get(idx + 1) else {
+            eprintln!("error: --wm-action requires an action name");
+            return ExitCode::from(2);
+        };
+        let window_id = args
+            .windows(2)
+            .find(|pair| pair[0] == "--window-id")
+            .map(|pair| pair[1].as_str());
+        return match window_mgmt::run_action_cli(action, window_id) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("keyriven: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args
+        .iter()
+        .any(|a| a == "--wm-switch" || a == "--wm-switch-prev")
+    {
+        let reverse = args.iter().any(|a| a == "--wm-switch-prev");
+        return run_wm_switcher_app(program, reverse);
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("keyriven {}", env!("CARGO_PKG_VERSION"));
@@ -396,7 +432,17 @@ fn build_launcher(app: &gtk4::Application, hidden_launch: bool) -> Rc<RefCell<La
         help_open: false,
         session: SessionContext::detect(hidden_launch),
         executable: resolve_from_env(),
+        wm: WmClient::new(),
+        wm_enabled: false,
+        wm_windows: Vec::new(),
+        wm_notice: None,
     }));
+    {
+        let mut l = launcher.borrow_mut();
+        if let Ok((wm_settings, _, _)) = l.wm.settings_get() {
+            l.wm_enabled = wm_settings.enabled;
+        }
+    }
 
     apply_appearance(&launcher.borrow());
     if let Some(err) = startup_clipboard_error {
@@ -788,6 +834,11 @@ fn show_welcome_dialog(st: &Rc<RefCell<Launcher>>, outcome: SetupOutcome, note: 
     let autostart_check =
         gtk4::CheckButton::with_label("Start Keyriven with my desktop session (login)");
     autostart_check.set_active(settings.autostart_enabled);
+    let wm_btn = gtk4::Button::with_label("Window Management…");
+    {
+        let st_wm = st.clone();
+        wm_btn.connect_clicked(move |_| open_window_mgmt_settings(&st_wm));
+    }
     let autostart_hint = gtk4::Label::new(Some(
         "Starts hidden at login so the toggle shortcut responds immediately. You can turn this off anytime.",
     ));
@@ -1348,7 +1399,39 @@ fn focus_entry(st: &Rc<RefCell<Launcher>>) {
     });
 }
 
+fn refresh_wm_snapshot(l: &mut Launcher) {
+    if !l.wm_enabled {
+        l.wm_windows.clear();
+        l.wm_notice = None;
+        return;
+    }
+    match l.wm.snapshot(std::process::id()) {
+        Ok((windows, caps)) => {
+            l.wm_windows = windows;
+            if caps
+                .operations
+                .iter()
+                .any(|op| op.op == "enumerate" && op.status != "supported")
+            {
+                l.wm_notice = Some(format!("{} {}", caps.summary, caps.setup_guidance));
+            } else {
+                l.wm_notice = None;
+            }
+        }
+        Err(err) => {
+            l.wm_windows.clear();
+            l.wm_notice = Some(err);
+        }
+    }
+}
+
 fn show_launcher(st: &Rc<RefCell<Launcher>>) {
+    {
+        let mut l = st.borrow_mut();
+        if l.wm_enabled {
+            refresh_wm_snapshot(&mut l);
+        }
+    }
     refresh(st);
     let l = st.borrow();
     l.window.present();
@@ -1865,7 +1948,7 @@ fn compute_rows(l: &Launcher) -> Vec<RowKind> {
         engine_notice: l.engine_notice.as_deref(),
         ai_pending: l.ai_tracker.is_pending(),
     };
-    present::compute_rows(&ctx)
+    present::compute_rows_with_windows(&ctx, l.wm_enabled, &l.wm_windows, l.wm_notice.as_deref())
 }
 
 /// Natural height of one row at the palette's inner width.
@@ -2360,6 +2443,28 @@ fn perform_context_action(st: &Rc<RefCell<Launcher>>, kind: RowKind, action_id: 
                 activate_command(st, &id, &prefix);
             }
         }
+        RowKind::Window { id, .. } => {
+            let outcome = {
+                let mut l = st.borrow_mut();
+                l.wm.action(Some(&id), action_id, std::process::id())
+            };
+            match outcome {
+                Ok(()) => {
+                    if action_id == "focus_window" || action_id == "close_window" {
+                        hide_launcher(st);
+                    } else {
+                        let mut l = st.borrow_mut();
+                        refresh_wm_snapshot(&mut l);
+                        drop(l);
+                        refresh(st);
+                    }
+                }
+                Err(err) => {
+                    let l = st.borrow();
+                    set_status(&l, Some(&err));
+                }
+            }
+        }
         RowKind::Engine(item) => match action_id {
             "open_file" | "reveal_file" => {
                 if action_id == "open_file" && !is_file_engine_item(&item) {
@@ -2603,6 +2708,19 @@ fn activate_row(st: &Rc<RefCell<Launcher>>, idx: usize) {
             set_status(&l, Some("Copied to clipboard"));
         }
         RowKind::Command { id, prefix, .. } => activate_command(st, &id, &prefix),
+        RowKind::Window { id, .. } => {
+            let outcome = {
+                let mut l = st.borrow_mut();
+                l.wm.action(Some(&id), "focus_window", std::process::id())
+            };
+            match outcome {
+                Ok(()) => hide_launcher(st),
+                Err(err) => {
+                    let l = st.borrow();
+                    set_status(&l, Some(&err));
+                }
+            }
+        }
         RowKind::Engine(item) => match item.action {
             Action::Copy => {
                 let l = st.borrow();
@@ -3153,6 +3271,11 @@ fn open_settings(st: &Rc<RefCell<Launcher>>) {
     let autostart_check =
         gtk4::CheckButton::with_label("Start Keyriven with my desktop session (login)");
     autostart_check.set_active(settings.autostart_enabled);
+    let wm_btn = gtk4::Button::with_label("Window Management…");
+    {
+        let st_wm = st.clone();
+        wm_btn.connect_clicked(move |_| open_window_mgmt_settings(&st_wm));
+    }
 
     let mut row = 0;
     let mut add_row = |label_text: &str, widget: &gtk4::Widget| {
@@ -3170,6 +3293,7 @@ fn open_settings(st: &Rc<RefCell<Launcher>>) {
     add_row("Snippets", snippet_scroll.upcast_ref());
     add_row("Toggle shortcut", shortcut_row.upcast_ref());
     add_row("Start on login", autostart_check.upcast_ref());
+    add_row("Window management", wm_btn.upcast_ref());
     body.append(&grid);
 
     let clipboard_heading = gtk4::Label::new(Some("Local clipboard history (opt-in)"));
@@ -3564,6 +3688,320 @@ fn open_settings(st: &Rc<RefCell<Launcher>>) {
         focus_entry(&st3);
     });
     dialog.present();
+}
+
+// --- Window Management (opt-in dialog & MRU switcher) -----------------------
+
+fn open_window_mgmt_settings(st: &Rc<RefCell<Launcher>>) {
+    let (window, launcher_binding, executable) = {
+        let mut l = st.borrow_mut();
+        l.open_dialogs += 1;
+        let binding = if l.settings.shortcut_binding.trim().is_empty() {
+            None
+        } else {
+            Some(l.settings.shortcut_binding.clone())
+        };
+        (l.window.clone(), binding, l.executable.clone())
+    };
+    let (caps, settings, defaults, load_err) = {
+        let mut l = st.borrow_mut();
+        let caps = l.wm.capabilities().ok();
+        match l.wm.settings_get() {
+            Ok((s, d, diag)) => (caps, s, d, diag),
+            Err(err) => (
+                caps,
+                WmSettings::default(),
+                WmSettings::default(),
+                Some(err),
+            ),
+        }
+    };
+    let occupied = collect_system_occupied();
+    let initial_plan = {
+        let mut l = st.borrow_mut();
+        l.wm.plan_shortcuts(launcher_binding.as_deref(), &occupied)
+            .unwrap_or_default()
+    };
+
+    let dialog = gtk4::Dialog::new();
+    dialog.set_transient_for(Some(&window));
+    dialog.set_modal(true);
+    dialog.set_title(Some("Window Management (optional)"));
+    dialog.set_default_size(640, 620);
+    let content = dialog.content_area();
+    content.set_margin_start(18);
+    content.set_margin_end(18);
+    content.set_margin_top(14);
+    content.set_margin_bottom(14);
+    content.set_spacing(10);
+
+    let enabled_check =
+        gtk4::CheckButton::with_label("Enable optional window management and global shortcuts");
+    enabled_check.set_active(settings.enabled);
+    let minimized_check =
+        gtk4::CheckButton::with_label("Include minimized windows in MRU switcher");
+    minimized_check.set_active(settings.include_minimized_in_switcher);
+    let cap_text = caps
+        .as_ref()
+        .map(|c| format!("{} — {}\n{}", c.backend, c.summary, c.setup_guidance))
+        .unwrap_or_else(|| "Window management backend could not be probed.".to_string());
+    let cap_label = gtk4::Label::new(Some(&cap_text));
+    cap_label.set_xalign(0.0);
+    cap_label.set_wrap(true);
+    cap_label.add_css_class("dim-label");
+
+    let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let mut entries: Vec<(String, gtk4::Entry)> = Vec::new();
+    for item in &initial_plan {
+        let row = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let lbl = gtk4::Label::new(Some(&item.label));
+        lbl.set_xalign(0.0);
+        lbl.set_width_chars(24);
+        let entry = gtk4::Entry::new();
+        entry.set_hexpand(true);
+        entry.set_placeholder_text(Some("Unbound"));
+        entry.set_text(
+            settings
+                .shortcuts
+                .get(&item.action)
+                .map(String::as_str)
+                .unwrap_or(""),
+        );
+        entry.update_property(&[gtk4::accessible::Property::Label(&format!(
+            "{} shortcut",
+            item.label
+        ))]);
+        top.append(&lbl);
+        top.append(&entry);
+        let status_text = match &item.conflict_reason {
+            Some(reason) => format!("Conflict: {reason}"),
+            None if item.status == "ready" => format!("Active ({})", item.display),
+            None => item.status.clone(),
+        };
+        let status_lbl = gtk4::Label::new(Some(&status_text));
+        status_lbl.set_xalign(0.0);
+        status_lbl.set_wrap(true);
+        status_lbl.add_css_class(if item.status == "conflict" {
+            "keyriven-warning"
+        } else {
+            "dim-label"
+        });
+        row.append(&top);
+        row.append(&status_lbl);
+        list_box.append(&row);
+        entries.push((item.action.clone(), entry));
+    }
+
+    let scroll = gtk4::ScrolledWindow::new();
+    scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    scroll.set_min_content_height(300);
+    scroll.set_vexpand(true);
+    scroll.set_child(Some(&list_box));
+
+    let msg_label = gtk4::Label::new(Some(load_err.as_deref().unwrap_or("")));
+    msg_label.set_xalign(0.0);
+    msg_label.set_wrap(true);
+    msg_label.set_visible(load_err.is_some());
+
+    let reset_btn = gtk4::Button::with_label("Reset Defaults");
+    let entries_reset = entries.clone();
+    let defaults_map = defaults.shortcuts;
+    let msg_reset = msg_label.clone();
+    reset_btn.connect_clicked(move |_| {
+        for (action, entry) in &entries_reset {
+            let val = defaults_map.get(action).map(String::as_str).unwrap_or("");
+            entry.set_text(val);
+        }
+        msg_reset.set_text("Loaded defaults. Click Save & Apply to persist.");
+        msg_reset.set_visible(true);
+    });
+
+    content.append(&enabled_check);
+    content.append(&minimized_check);
+    content.append(&cap_label);
+    content.append(&scroll);
+    content.append(&reset_btn);
+    content.append(&msg_label);
+    dialog.add_button("Close", gtk4::ResponseType::Cancel);
+    dialog.add_button("Save & Apply", gtk4::ResponseType::Ok);
+
+    let st_save = st.clone();
+    let msg_save = msg_label.clone();
+    dialog.connect_response(move |d, response| {
+        if response != gtk4::ResponseType::Ok {
+            d.close();
+            return;
+        }
+        let mut shortcuts = std::collections::BTreeMap::new();
+        for (action, entry) in &entries {
+            shortcuts.insert(action.clone(), entry.text().trim().to_string());
+        }
+        let next = WmSettings {
+            enabled: enabled_check.is_active(),
+            shortcuts,
+            include_minimized_in_switcher: minimized_check.is_active(),
+        };
+        let occupied = collect_system_occupied();
+        let save_outcome = {
+            let mut l = st_save.borrow_mut();
+            l.wm.settings_set(&next).and_then(|saved| {
+                let planned = l
+                    .wm
+                    .plan_shortcuts(launcher_binding.as_deref(), &occupied)?;
+                l.wm_enabled = saved.enabled;
+                refresh_wm_snapshot(&mut l);
+                Ok((saved, planned))
+            })
+        };
+        match save_outcome {
+            Ok((saved, planned)) => {
+                let runner = ProcessGSettings::new();
+                let sync_err =
+                    sync_gnome_wm_shortcuts(&runner, &executable.command, saved.enabled, &planned)
+                        .err();
+                let conflicts = planned.iter().filter(|p| p.status == "conflict").count();
+                if let Some(err) = sync_err {
+                    msg_save.set_text(&format!("Saved settings, but GNOME shortcut update failed: {err}"));
+                    msg_save.set_visible(true);
+                } else if conflicts > 0 {
+                    msg_save.set_text(&format!(
+                        "Saved. {conflicts} shortcut(s) skipped due to conflicts — existing shortcuts preserved."
+                    ));
+                    msg_save.set_visible(true);
+                } else {
+                    refresh(&st_save);
+                    d.close();
+                }
+            }
+            Err(err) => {
+                msg_save.set_text(&err);
+                msg_save.set_visible(true);
+            }
+        }
+    });
+    let st_destroy = st.clone();
+    dialog.connect_destroy(move |_| {
+        let mut l = st_destroy.borrow_mut();
+        l.open_dialogs = l.open_dialogs.saturating_sub(1);
+    });
+    dialog.present();
+}
+
+fn render_switcher_view(container: &gtk4::Box, view: &Result<window_mgmt::WmSwitcherView, String>) {
+    while let Some(child) = container.first_child() {
+        container.remove(&child);
+    }
+    match view {
+        Ok(v) if v.active && !v.items.is_empty() => {
+            for (idx, item) in v.items.iter().take(8).enumerate() {
+                let text = if item.app_name.trim().is_empty() {
+                    item.display_title().to_string()
+                } else {
+                    format!("{} — {}", item.display_title(), item.app_name)
+                };
+                let row = gtk4::Label::new(Some(&text));
+                row.set_xalign(0.0);
+                row.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                if idx == v.selected_index {
+                    row.add_css_class("keyriven-footer-action");
+                }
+                container.append(&row);
+            }
+        }
+        Ok(_) => {
+            let empty = gtk4::Label::new(Some("No eligible open windows."));
+            empty.set_xalign(0.0);
+            container.append(&empty);
+        }
+        Err(err) => {
+            let msg = gtk4::Label::new(Some(err));
+            msg.set_xalign(0.0);
+            msg.set_wrap(true);
+            container.append(&msg);
+        }
+    }
+}
+
+fn run_wm_switcher_app(program: String, initial_reverse: bool) -> ExitCode {
+    let app = gtk4::Application::new(
+        Some("io.github.prakhar-1005.keyriven.switcher"),
+        gio::ApplicationFlags::NON_UNIQUE,
+    );
+    app.connect_activate(move |app| {
+        let client = Rc::new(RefCell::new(WmClient::new()));
+        let self_pid = std::process::id();
+        let initial = client
+            .borrow_mut()
+            .switcher_step(true, initial_reverse, self_pid);
+        let win = gtk4::ApplicationWindow::new(app);
+        win.set_title(Some("Keyriven Window Switcher"));
+        win.set_decorated(false);
+        win.set_resizable(false);
+        win.set_default_size(520, -1);
+
+        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        root.set_margin_top(14);
+        root.set_margin_bottom(12);
+        root.set_margin_start(14);
+        root.set_margin_end(14);
+        let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        let hint = gtk4::Label::new(Some(
+            "Release modifier or press Enter to activate · Shift reverses · Esc cancels",
+        ));
+        hint.add_css_class("dim-label");
+        root.append(&list_box);
+        root.append(&hint);
+        win.set_child(Some(&root));
+
+        render_switcher_view(&list_box, &initial);
+
+        let keys = gtk4::EventControllerKey::new();
+        keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let c_press = client.clone();
+        let w_press = win.clone();
+        let lb_press = list_box.clone();
+        keys.connect_key_pressed(move |_, key, _, mods| match key {
+            gdk::Key::Escape => {
+                c_press.borrow_mut().switcher_cancel();
+                w_press.close();
+                glib::Propagation::Stop
+            }
+            gdk::Key::Return | gdk::Key::KP_Enter => {
+                let _ = c_press.borrow_mut().switcher_release(self_pid);
+                w_press.close();
+                glib::Propagation::Stop
+            }
+            gdk::Key::Tab | gdk::Key::Down => {
+                let rev = mods.contains(gdk::ModifierType::SHIFT_MASK);
+                let next = c_press.borrow_mut().switcher_step(false, rev, self_pid);
+                render_switcher_view(&lb_press, &next);
+                glib::Propagation::Stop
+            }
+            gdk::Key::ISO_Left_Tab | gdk::Key::Up => {
+                let next = c_press.borrow_mut().switcher_step(false, true, self_pid);
+                render_switcher_view(&lb_press, &next);
+                glib::Propagation::Stop
+            }
+            _ => glib::Propagation::Proceed,
+        });
+        let c_rel = client.clone();
+        let w_rel = win.clone();
+        keys.connect_key_released(move |_, key, _, _| {
+            if matches!(
+                key,
+                gdk::Key::Alt_L | gdk::Key::Alt_R | gdk::Key::Control_L | gdk::Key::Control_R
+            ) {
+                if let Ok(WmSwitcherDecision { .. }) = c_rel.borrow_mut().switcher_release(self_pid)
+                {
+                    w_rel.close();
+                }
+            }
+        });
+        win.add_controller(keys);
+        win.present();
+    });
+    app.run_with_args(&[program]).into()
 }
 
 // --- AI ----------------------------------------------------------------------

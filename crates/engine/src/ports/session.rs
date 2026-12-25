@@ -178,6 +178,13 @@ const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         prefix: "!",
         alias: "sn",
     },
+    BuiltinCommand {
+        id: "command:windows",
+        title: "Windows",
+        subtitle: "Command · Search and manage open windows (win or :)",
+        prefix: ":",
+        alias: "win",
+    },
 ];
 
 const PRIORITY_EXACT_USER_ALIAS: u8 = 0;
@@ -208,6 +215,7 @@ pub struct LauncherSession {
     personal: Personalization,
     clipboard: ClipboardStore,
     clipboard_startup_error: Option<String>,
+    wm: crate::windows::WindowManagerSession,
 }
 
 impl LauncherSession {
@@ -228,6 +236,7 @@ impl LauncherSession {
         let clipboard_startup_error = clipboard
             .prune(now, personal.clipboard_retention_days)
             .err();
+        let wm = crate::windows::WindowManagerSession::from_usage_path(usage_path.as_deref());
         Self {
             apps: Vec::new(),
             indexed_files: Vec::new(),
@@ -236,7 +245,16 @@ impl LauncherSession {
             personal,
             clipboard,
             clipboard_startup_error,
+            wm,
         }
+    }
+
+    pub fn wm(&self) -> &crate::windows::WindowManagerSession {
+        &self.wm
+    }
+
+    pub fn wm_mut(&mut self) -> &mut crate::windows::WindowManagerSession {
+        &mut self.wm
     }
 
     pub fn clipboard_startup_error(&self) -> Option<&str> {
@@ -607,6 +625,10 @@ impl LauncherSession {
             return self.search_clipboard(query, rest, now, limit);
         }
 
+        if let Some(rest) = query.strip_prefix(':') {
+            return self.search_windows_mode(query, rest, limit);
+        }
+
         let mut ranked: Vec<RankedResult> = self
             .rank_apps(query, now, limit)
             .into_iter()
@@ -614,6 +636,13 @@ impl LauncherSession {
             .collect();
         ranked.extend(self.rank_quicklinks(query, limit));
         ranked.extend(self.rank_commands(query, now, limit));
+        if self.wm.settings().enabled {
+            for item in self.wm.search(query, limit) {
+                ranked.push(RankedResult::normal(
+                    self.window_result(&item.window, item.score),
+                ));
+            }
+        }
         if files_ready {
             // Rank files even when apps already fill the page: a strong file
             // match may legitimately outrank the weakest app result.
@@ -751,6 +780,85 @@ impl LauncherSession {
             file_query: None,
             files_ready: true,
             error: prune_error,
+        }
+    }
+
+    fn window_result(&self, win: &crate::windows::model::WindowInfo, score: i64) -> LaunchResult {
+        let mut parts = Vec::new();
+        parts.push("Window".to_string());
+        if !win.app_name.trim().is_empty() {
+            parts.push(win.app_name.trim().to_string());
+        }
+        if win.minimized {
+            parts.push("minimized".to_string());
+        } else if win.maximized {
+            parts.push("maximized".to_string());
+        }
+        LaunchResult {
+            id: format!("window:{}", win.id),
+            kind: KIND_WINDOW.to_string(),
+            title: clean_text(win.display_title(), MAX_TITLE_BYTES),
+            subtitle: clean_text(&parts.join(" · "), MAX_SUBTITLE_BYTES),
+            action: ACTION_FOCUS_WINDOW.to_string(),
+            value: win.id.clone(),
+            icon_ref: "symbol:macwindow".to_string(),
+            score,
+            actionable: true,
+            pinned: None,
+        }
+    }
+
+    fn search_windows_mode(&self, query: &str, rest: &str, limit: usize) -> SearchResponse {
+        if !self.wm.settings().enabled {
+            return hint_response(
+                MODE_WINDOW,
+                query,
+                hint(
+                    "windows-off",
+                    "Window management is off",
+                    "Enable optional window management in Settings to search and arrange open windows.",
+                ),
+            );
+        }
+        let matches = self.wm.search(rest.trim(), limit);
+        if matches.is_empty() {
+            let row = if rest.trim().is_empty() {
+                if let Some(caps) = self.wm.capabilities() {
+                    if !caps.is_supported("enumerate") {
+                        hint("windows-unavailable", &caps.summary, &caps.setup_guidance)
+                    } else {
+                        hint(
+                            "windows-empty",
+                            "No eligible open windows",
+                            "Open another application window and try again.",
+                        )
+                    }
+                } else {
+                    hint(
+                        "windows-empty",
+                        "No eligible open windows",
+                        "Open another application window and try again.",
+                    )
+                }
+            } else {
+                hint(
+                    "windows-no-match",
+                    "No matching open windows",
+                    "Search by window title or application name.",
+                )
+            };
+            return hint_response(MODE_WINDOW, query, row);
+        }
+        SearchResponse {
+            mode: MODE_WINDOW.to_string(),
+            query: query.to_string(),
+            results: matches
+                .into_iter()
+                .map(|m| self.window_result(&m.window, m.score))
+                .collect(),
+            file_query: None,
+            files_ready: true,
+            error: None,
         }
     }
 
@@ -933,7 +1041,7 @@ impl LauncherSession {
                 .then_with(|| lower_key(a.2.title).cmp(&lower_key(b.2.title)))
                 .then_with(|| a.2.id.cmp(b.2.id))
         });
-        scored.truncate(limit.min(2));
+        scored.truncate(limit.min(BUILTIN_COMMANDS.len()));
         scored
             .into_iter()
             .map(|(priority, score, command)| RankedResult {

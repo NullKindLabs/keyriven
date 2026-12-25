@@ -17,6 +17,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsWindowController: SettingsWindowController?
     private var launcherSettingsController: LauncherSettingsWindowController?
     private var clipboardHistoryController: ClipboardHistoryWindowController?
+    private var windowManager: WindowManagementCoordinator?
+    private var windowSettingsController: WindowManagementSettingsWindowController?
     private let singleInstance = SingleInstance()
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
@@ -76,6 +78,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let cachedApps = AppCatalog.loadCache(from: cacheURL) ?? []
         let controller = LauncherController(core: core, apps: cachedApps)
         self.controller = controller
+        let windowManager = WindowManagementCoordinator(core: core)
+        self.windowManager = windowManager
+        controller.windowManager = windowManager
 
         // Optional remote-monitoring feature. Off unless the user's config
         // enables it; never contacts a host during startup otherwise.
@@ -94,6 +99,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             preferred: hotkeyStore.load()
         )
         applyActiveShortcut(binding)
+        windowManager.start(launcherHotkey: binding)
         if startInMonitor {
             monitor.showDashboard()
         } else {
@@ -145,6 +151,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         launcherSettingsController = nil
         clipboardHistoryController?.close()
         clipboardHistoryController = nil
+        windowSettingsController?.close()
+        windowSettingsController = nil
+        windowManager?.stop()
+        windowManager = nil
         controller?.shutdown()
         monitor?.shutdown()
         monitor = nil
@@ -205,6 +215,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         clipboardItem.target = self
         appMenu.addItem(clipboardItem)
+        let windowItem = NSMenuItem(
+            title: "Window Management…",
+            action: #selector(openWindowManagement(_:)),
+            keyEquivalent: ""
+        )
+        windowItem.target = self
+        appMenu.addItem(windowItem)
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(
             withTitle: "Hide Keyriven",
@@ -278,6 +295,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         clipboardItem.target = self
         menu.addItem(clipboardItem)
+        let windowItem = NSMenuItem(
+            title: "Window Management…",
+            action: #selector(openWindowManagement(_:)),
+            keyEquivalent: ""
+        )
+        windowItem.target = self
+        menu.addItem(windowItem)
         menu.addItem(NSMenuItem.separator())
         let quitItem = NSMenuItem(title: "Quit Keyriven", action: #selector(quitFromMenu(_:)), keyEquivalent: "")
         quitItem.target = self
@@ -302,6 +326,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func applyActiveShortcut(_ binding: HotkeyBinding?) {
         controller?.setShortcut(binding)
+        windowManager?.updateLauncherHotkey(binding)
         updateShortcutPresentation(binding)
     }
 
@@ -358,6 +383,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             )
         }
         clipboardHistoryController?.present()
+    }
+
+    @objc func openWindowManagement(_ sender: Any?) {
+        guard let windowManager = windowManager else { return }
+        controller?.hidePalette()
+        if windowSettingsController == nil {
+            windowSettingsController = WindowManagementSettingsWindowController(coordinator: windowManager)
+        }
+        windowSettingsController?.present()
     }
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {

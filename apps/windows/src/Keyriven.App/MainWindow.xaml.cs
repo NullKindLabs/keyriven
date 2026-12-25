@@ -30,6 +30,8 @@ public partial class MainWindow : Window
     private readonly AiRequestTracker _aiTracker = new();
     private CancellationTokenSource? _aiCancellation;
     private SettingsWindow? _settingsWindow;
+    private WindowManagementCoordinator? _windowManager;
+    private WindowManagementSettingsWindow? _windowSettingsWindow;
     private Forms.NotifyIcon? _trayIcon;
     private Forms.ContextMenuStrip? _trayMenu;
     private bool _filesReady;
@@ -158,6 +160,8 @@ public partial class MainWindow : Window
         _hwnd = handle;
         _hwndSource = HwndSource.FromHwnd(handle);
         _hwndSource?.AddHook(WndProc);
+        _windowManager = new WindowManagementCoordinator(_core);
+        _windowManager.Attach(handle, _hotkey.Active?.Token);
         UpdateClipboardListener();
         CreateTrayIcon();
     }
@@ -245,10 +249,13 @@ public partial class MainWindow : Window
             openItem.Click += (_, _) => Dispatcher.BeginInvoke(new Action(ShowLauncher));
             var settingsItem = new Forms.ToolStripMenuItem("Settings…");
             settingsItem.Click += (_, _) => Dispatcher.BeginInvoke(new Action(OpenSettings));
+            var windowsItem = new Forms.ToolStripMenuItem("Window Management…");
+            windowsItem.Click += (_, _) => Dispatcher.BeginInvoke(new Action(OpenWindowManagementSettings));
             var exitItem = new Forms.ToolStripMenuItem("Exit Keyriven");
             exitItem.Click += (_, _) => Dispatcher.BeginInvoke(new Action(ExitApplication));
             menu.Items.Add(openItem);
             menu.Items.Add(settingsItem);
+            menu.Items.Add(windowsItem);
             menu.Items.Add(new Forms.ToolStripSeparator());
             menu.Items.Add(exitItem);
 
@@ -305,6 +312,16 @@ public partial class MainWindow : Window
         SearchBox.Text = string.Empty;
         _suppressTextChanged = false;
         Placeholder.Visibility = Visibility.Visible;
+        try
+        {
+            if (_windowManager is not null && _windowManager.SettingsAndDefaults().Settings.Enabled)
+            {
+                _windowManager.RefreshSnapshot();
+            }
+        }
+        catch (Exception)
+        {
+        }
         RefreshResults(preserveSelectionId: null);
 
         if (!IsVisible)
@@ -594,7 +611,12 @@ public partial class MainWindow : Window
         {
             return false;
         }
-        var actions = KeyrivenCoreBridge.ContextActions(result, _viewModel.IsFavorite(result));
+        var actions = result.Kind == "window"
+            ? _core.WmContextActions(result.Value)
+                .Where(a => a.Enabled)
+                .Select(a => new CoreContextAction { Id = a.Id, Label = a.Label, Kind = a.Kind })
+                .ToList()
+            : KeyrivenCoreBridge.ContextActions(result, _viewModel.IsFavorite(result));
         if (actions.Count == 0)
         {
             return false;
@@ -811,6 +833,34 @@ public partial class MainWindow : Window
                 Announce(favoriteMessage);
                 FocusSearchBox(selectAll: false);
                 break;
+            case "focus_window":
+            case "minimize_window":
+            case "close_window":
+            case "snap_left":
+            case "snap_right":
+            case "snap_top":
+            case "snap_bottom":
+            case "snap_top_left":
+            case "snap_top_right":
+            case "snap_bottom_left":
+            case "snap_bottom_right":
+            case "maximize":
+            case "center":
+            case "restore":
+            case "next_monitor":
+                if (result.Kind == "window")
+                {
+                    var wmError = _windowManager?.PerformAction(result.Value, action.Kind);
+                    if (!string.IsNullOrEmpty(wmError))
+                    {
+                        ShowError("Window action unavailable", wmError);
+                    }
+                    else
+                    {
+                        HideLauncher();
+                    }
+                }
+                break;
         }
     }
 
@@ -980,6 +1030,17 @@ public partial class MainWindow : Window
             case "open_command":
                 OpenCommand(result);
                 break;
+            case "focus_window":
+                var focusError = _windowManager?.PerformAction(result.Value, "focus_window");
+                if (!string.IsNullOrEmpty(focusError))
+                {
+                    ShowError("Window action unavailable", focusError);
+                }
+                else
+                {
+                    HideLauncher();
+                }
+                break;
             case "ask_ai":
                 SubmitAi(result.Value);
                 break;
@@ -1026,6 +1087,26 @@ public partial class MainWindow : Window
         _settingsWindow.Show();
         _settingsWindow.Activate();
         _settingsWindow.Focus();
+    }
+
+    private void OpenWindowManagementSettings()
+    {
+        if (_exiting || _windowManager is null)
+        {
+            return;
+        }
+        if (IsVisible)
+        {
+            HideLauncher();
+        }
+        if (_windowSettingsWindow is null)
+        {
+            _windowSettingsWindow = new WindowManagementSettingsWindow(_windowManager);
+            _windowSettingsWindow.Closed += (_, _) => _windowSettingsWindow = null;
+        }
+        _windowSettingsWindow.Show();
+        _windowSettingsWindow.Activate();
+        _windowSettingsWindow.Focus();
     }
 
     private void CancelAi()
@@ -1249,6 +1330,10 @@ public partial class MainWindow : Window
         CancelAi();
         _settingsWindow?.Close();
         _settingsWindow = null;
+        _windowSettingsWindow?.Close();
+        _windowSettingsWindow = null;
+        _windowManager?.Dispose();
+        _windowManager = null;
         _aiClient.Dispose();
         _hotkey.Dispose();
         if (_trayIcon is not null)

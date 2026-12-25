@@ -140,6 +140,51 @@ internal static class CoreInterop
     [DllImport(LibraryName, EntryPoint = "keyriven_core_clipboard_clear", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     internal static extern IntPtr keyriven_core_clipboard_clear(IntPtr core);
 
+    [DllImport(LibraryName, EntryPoint = "keyriven_core_wm_settings_get", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr keyriven_core_wm_settings_get(
+        IntPtr core,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? requestJson);
+
+    [DllImport(LibraryName, EntryPoint = "keyriven_core_wm_settings_set", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr keyriven_core_wm_settings_set(
+        IntPtr core,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string json);
+
+    [DllImport(LibraryName, EntryPoint = "keyriven_core_wm_capabilities", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr keyriven_core_wm_capabilities(
+        IntPtr core,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string requestJson);
+
+    [DllImport(LibraryName, EntryPoint = "keyriven_core_wm_set_snapshot", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr keyriven_core_wm_set_snapshot(
+        IntPtr core,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string snapshotJson);
+
+    [DllImport(LibraryName, EntryPoint = "keyriven_core_wm_plan_shortcuts", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr keyriven_core_wm_plan_shortcuts(
+        IntPtr core,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string requestJson);
+
+    [DllImport(LibraryName, EntryPoint = "keyriven_core_wm_plan_action", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr keyriven_core_wm_plan_action(
+        IntPtr core,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string requestJson);
+
+    [DllImport(LibraryName, EntryPoint = "keyriven_core_wm_switcher", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr keyriven_core_wm_switcher(
+        IntPtr core,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string requestJson);
+
+    [DllImport(LibraryName, EntryPoint = "keyriven_core_wm_context_actions", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr keyriven_core_wm_context_actions(
+        IntPtr core,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string windowId);
+
+    [DllImport(LibraryName, EntryPoint = "keyriven_core_wm_search", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr keyriven_core_wm_search(
+        IntPtr core,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string requestJson);
+
     [DllImport(LibraryName, EntryPoint = "keyriven_core_string_free", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     internal static extern void keyriven_core_string_free(IntPtr value);
 }

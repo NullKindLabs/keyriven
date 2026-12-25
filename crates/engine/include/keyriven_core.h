@@ -153,6 +153,22 @@ char *keyriven_core_clipboard_pin(KeyrivenCore *core, const char *id, int32_t pi
 char *keyriven_core_clipboard_delete(KeyrivenCore *core, const char *id);
 char *keyriven_core_clipboard_clear(KeyrivenCore *core);
 
+/*
+ * Optional cross-platform window management. All entry points return owned
+ * UTF-8 JSON released with keyriven_core_string_free. Window titles stay in
+ * transient memory only and are never persisted. Shortcut registration is
+ * opt-in (`enabled: false` by default).
+ */
+char *keyriven_core_wm_settings_get(KeyrivenCore *core, const char *request_json);
+char *keyriven_core_wm_settings_set(KeyrivenCore *core, const char *json);
+char *keyriven_core_wm_capabilities(KeyrivenCore *core, const char *request_json);
+char *keyriven_core_wm_set_snapshot(KeyrivenCore *core, const char *snapshot_json);
+char *keyriven_core_wm_plan_shortcuts(KeyrivenCore *core, const char *request_json);
+char *keyriven_core_wm_plan_action(KeyrivenCore *core, const char *request_json);
+char *keyriven_core_wm_switcher(KeyrivenCore *core, const char *request_json);
+char *keyriven_core_wm_context_actions(KeyrivenCore *core, const char *window_id);
+char *keyriven_core_wm_search(KeyrivenCore *core, const char *request_json);
+
 #ifdef __cplusplus
 }
 #endif

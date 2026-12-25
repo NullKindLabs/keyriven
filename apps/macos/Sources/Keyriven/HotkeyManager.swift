@@ -517,19 +517,47 @@ struct HotkeyPressGate: Equatable {
     }
 }
 
+/// Pure Carbon hotkey event routing predicate so each handler declines
+/// unrelated signatures and unregistered IDs with `eventNotHandledErr`.
+enum CarbonHotKeyRouter {
+    static func shouldHandle(
+        expectedSignature: OSType,
+        registeredIDs: Set<UInt32>,
+        receivedSignature: OSType,
+        receivedID: UInt32
+    ) -> Bool {
+        receivedSignature == expectedSignature && registeredIDs.contains(receivedID)
+    }
+}
+
 /// Registers exactly one global hotkey through Carbon's RegisterEventHotKey.
 /// Carbon reports collisions with other hotkeys instead of overriding them.
 final class HotkeyManager {
-    fileprivate static let signature: OSType = 0x4B56_5256 // 'KVRV'
+    static let signature: OSType = 0x4B56_5256 // 'KVRV'
+
+    private struct CarbonHotKeyHandle {
+        let ref: EventHotKeyRef
+        let id: UInt32
+    }
 
     private var handlerRef: EventHandlerRef?
-    private var registration: HotkeyRegistrationModel<EventHotKeyRef>?
+    private var registration: HotkeyRegistrationModel<CarbonHotKeyHandle>?
+    private var registeredIDs: Set<UInt32> = []
     private var onToggle: (() -> Void)?
     private var hotKeySequence: UInt32 = 0
     private var pressGate = HotkeyPressGate()
 
     var activeBinding: HotkeyBinding? {
         registration?.activeBinding
+    }
+
+    func handlesHotKey(signature: OSType, id: UInt32) -> Bool {
+        CarbonHotKeyRouter.shouldHandle(
+            expectedSignature: Self.signature,
+            registeredIDs: registeredIDs,
+            receivedSignature: signature,
+            receivedID: id
+        )
     }
 
     func start(onToggle: @escaping () -> Void) -> HotkeyBinding? {
@@ -544,13 +572,14 @@ final class HotkeyManager {
             return nil
         }
 
-        let model = HotkeyRegistrationModel<EventHotKeyRef>(
+        let model = HotkeyRegistrationModel<CarbonHotKeyHandle>(
             occupied: { HotkeyPlanner.enabledSystemHotkeys() },
             register: { [weak self] binding in
                 self?.registerCarbon(binding)
             },
-            unregister: { reference in
-                UnregisterEventHotKey(reference)
+            unregister: { [weak self] handle in
+                self?.registeredIDs.remove(handle.id)
+                UnregisterEventHotKey(handle.ref)
             }
         )
         registration = model
@@ -562,9 +591,13 @@ final class HotkeyManager {
         return nil
     }
 
-    private func registerCarbon(_ binding: HotkeyBinding) -> EventHotKeyRef? {
+    private func registerCarbon(_ binding: HotkeyBinding) -> CarbonHotKeyHandle? {
         hotKeySequence &+= 1
-        let identifier = EventHotKeyID(signature: HotkeyManager.signature, id: hotKeySequence)
+        if hotKeySequence == 0 {
+            hotKeySequence = 1
+        }
+        let id = hotKeySequence
+        let identifier = EventHotKeyID(signature: HotkeyManager.signature, id: id)
         var reference: EventHotKeyRef?
         let status = RegisterEventHotKey(
             binding.keyCode,
@@ -575,7 +608,8 @@ final class HotkeyManager {
             &reference
         )
         guard status == noErr, let reference = reference else { return nil }
-        return reference
+        registeredIDs.insert(id)
+        return CarbonHotKeyHandle(ref: reference, id: id)
     }
 
     /// Try a user-chosen chord transactionally. On conflict the previous
@@ -595,6 +629,7 @@ final class HotkeyManager {
     func stop() {
         registration?.stop()
         registration = nil
+        registeredIDs.removeAll()
         if let handler = handlerRef {
             RemoveEventHandler(handler)
             handlerRef = nil
@@ -667,7 +702,7 @@ private let hotKeyCallback: EventHandlerUPP = { _, event, userData in
         nil,
         &identifier
     )
-    guard status == noErr, identifier.signature == HotkeyManager.signature else {
+    guard status == noErr, managerHandlesEvent(userData: userData, identifier: identifier) else {
         return OSStatus(eventNotHandledErr)
     }
     let manager = Unmanaged<HotkeyManager>.fromOpaque(userData).takeUnretainedValue()
@@ -681,4 +716,9 @@ private let hotKeyCallback: EventHandlerUPP = { _, event, userData in
     default:
         return OSStatus(eventNotHandledErr)
     }
+}
+
+private func managerHandlesEvent(userData: UnsafeMutableRawPointer, identifier: EventHotKeyID) -> Bool {
+    let manager = Unmanaged<HotkeyManager>.fromOpaque(userData).takeUnretainedValue()
+    return manager.handlesHotKey(signature: identifier.signature, id: identifier.id)
 }

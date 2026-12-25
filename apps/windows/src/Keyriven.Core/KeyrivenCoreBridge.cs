@@ -9,7 +9,7 @@ namespace Keyriven.Core;
 /// calculator evaluation, fuzzy ranking, frecency persistence and hint text are
 /// produced in Rust; this class only marshals JSON across the C ABI.
 /// </summary>
-public sealed class KeyrivenCoreBridge : IDisposable
+public sealed partial class KeyrivenCoreBridge : IDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
