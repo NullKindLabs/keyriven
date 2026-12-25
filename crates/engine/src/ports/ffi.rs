@@ -700,6 +700,347 @@ pub unsafe extern "C" fn keyriven_core_clipboard_clear(core: *mut KeyrivenCore) 
     )
 }
 
+/// Get persisted window-management settings plus platform defaults.
+/// Request JSON may be NULL or `{"platform":"macos"|"windows"|...}`.
+///
+/// # Safety
+/// `core` must be NULL or live; `request_json` must be NULL or valid UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn keyriven_core_wm_settings_get(
+    core: *mut KeyrivenCore,
+    request_json: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<serde_json::Value, String> {
+        if core.is_null() {
+            return Err("Shared core is unavailable".to_string());
+        }
+        let platform = match cstr_to_string(request_json) {
+            Some(text) if !text.trim().is_empty() => {
+                let v: serde_json::Value = serde_json::from_str(&text)
+                    .map_err(|_| "Invalid window settings request JSON".to_string())?;
+                crate::windows::shortcuts::PlatformKind::parse(
+                    v.get("platform").and_then(|p| p.as_str()).unwrap_or(""),
+                )
+            }
+            _ => crate::windows::shortcuts::PlatformKind::MacOs,
+        };
+        // SAFETY: non-null core from keyriven_core_new; access serialized.
+        let core = unsafe { &*core };
+        let session = lock_session(core);
+        let defaults = crate::windows::shortcuts::WindowSettings::defaults_for(platform);
+        let effective = session.wm().settings().filled_with_defaults(platform);
+        Ok(serde_json::json!({
+            "ok": true,
+            "settings": effective,
+            "defaults": defaults,
+            "diagnostic": session.wm().settings_diagnostic(),
+        }))
+    }));
+    ok_or_error_json(
+        outcome.unwrap_or_else(|_| Err("Window-management settings unavailable".to_string())),
+    )
+}
+
+/// Validate and atomically persist window-management settings (no window titles
+/// are ever accepted or stored).
+///
+/// # Safety
+/// `core` must be NULL or live; `json` must be a NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn keyriven_core_wm_settings_set(
+    core: *mut KeyrivenCore,
+    json: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<serde_json::Value, String> {
+        if core.is_null() {
+            return Err("Shared core is unavailable".to_string());
+        }
+        let text =
+            cstr_to_string(json).ok_or_else(|| "Invalid window settings JSON".to_string())?;
+        let data: crate::windows::shortcuts::WindowSettings =
+            serde_json::from_str(&text).map_err(|_| "Invalid window settings JSON".to_string())?;
+        // SAFETY: non-null core from keyriven_core_new; access serialized.
+        let core = unsafe { &*core };
+        let mut session = lock_session(core);
+        let saved = session.wm_mut().set_settings(data)?;
+        Ok(serde_json::json!({"ok": true, "settings": saved}))
+    }));
+    ok_or_error_json(
+        outcome.unwrap_or_else(|_| Err("Window-management settings could not be saved".to_string())),
+    )
+}
+
+/// Compute platform capabilities and attach them to the session (when `core`
+/// is non-NULL). Request JSON:
+/// `{"platform":"macos","accessibilityGranted":true}` (or `"windows"`, etc.).
+///
+/// # Safety
+/// `core` may be NULL; `request_json` must be NULL or valid UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn keyriven_core_wm_capabilities(
+    core: *mut KeyrivenCore,
+    request_json: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<serde_json::Value, String> {
+        let text = cstr_to_string(request_json)
+            .ok_or_else(|| "Invalid capabilities request JSON".to_string())?;
+        let v: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|_| "Invalid capabilities request JSON".to_string())?;
+        let platform = crate::windows::shortcuts::PlatformKind::parse(
+            v.get("platform").and_then(|p| p.as_str()).unwrap_or(""),
+        );
+        let report = match platform {
+            crate::windows::shortcuts::PlatformKind::MacOs => {
+                let granted = v
+                    .get("accessibilityGranted")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
+                crate::windows::capabilities::macos(granted)
+            }
+            crate::windows::shortcuts::PlatformKind::Windows => {
+                crate::windows::capabilities::windows()
+            }
+            crate::windows::shortcuts::PlatformKind::LinuxX11 => {
+                let display = v
+                    .get("displayAvailable")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
+                let ewmh = v
+                    .get("ewmhSupported")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
+                crate::windows::capabilities::linux_x11(display, ewmh)
+            }
+            crate::windows::shortcuts::PlatformKind::LinuxWaylandGnome => {
+                let desktop = v
+                    .get("desktop")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("ubuntu:GNOME");
+                let ext = v
+                    .get("extensionAvailable")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
+                let ver = v.get("extensionVersion").and_then(|s| s.as_str());
+                crate::windows::capabilities::linux_wayland_gnome(desktop, ext, ver)
+            }
+            crate::windows::shortcuts::PlatformKind::LinuxWaylandGeneric => {
+                let desktop = v
+                    .get("desktop")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("Wayland");
+                crate::windows::capabilities::linux_wayland_generic(desktop)
+            }
+        };
+        if !core.is_null() {
+            // SAFETY: non-null core from keyriven_core_new; access serialized.
+            let core = unsafe { &*core };
+            let mut session = lock_session(core);
+            session.wm_mut().set_capabilities(report.clone());
+        }
+        Ok(serde_json::json!({"ok": true, "capabilities": report}))
+    }));
+    ok_or_error_json(
+        outcome.unwrap_or_else(|_| Err("Window-management capabilities unavailable".to_string())),
+    )
+}
+
+/// Replace the transient in-memory window and monitor snapshot. Titles are
+/// never persisted to disk.
+///
+/// # Safety
+/// `core` must be NULL or live; `snapshot_json` must be valid UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn keyriven_core_wm_set_snapshot(
+    core: *mut KeyrivenCore,
+    snapshot_json: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<serde_json::Value, String> {
+        if core.is_null() {
+            return Err("Shared core is unavailable".to_string());
+        }
+        let text = cstr_to_string(snapshot_json)
+            .ok_or_else(|| "Invalid window snapshot JSON".to_string())?;
+        let snapshot: crate::windows::model::WindowSnapshot =
+            serde_json::from_str(&text).map_err(|_| "Invalid window snapshot JSON".to_string())?;
+        // SAFETY: non-null core from keyriven_core_new; access serialized.
+        let core = unsafe { &*core };
+        let mut session = lock_session(core);
+        session.wm_mut().set_snapshot(snapshot);
+        let count = session.wm().ordered_windows(true).len();
+        Ok(serde_json::json!({"ok": true, "windowCount": count}))
+    }));
+    ok_or_error_json(
+        outcome.unwrap_or_else(|_| Err("Window snapshot could not be updated".to_string())),
+    )
+}
+
+/// Evaluate per-action window shortcuts against opt-in state, OS reservations,
+/// Keyriven's launcher shortcut, external occupied chords and duplicates.
+///
+/// # Safety
+/// `core` must be NULL or live; `request_json` must be valid UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn keyriven_core_wm_plan_shortcuts(
+    core: *mut KeyrivenCore,
+    request_json: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<serde_json::Value, String> {
+        if core.is_null() {
+            return Err("Shared core is unavailable".to_string());
+        }
+        let text = cstr_to_string(request_json)
+            .ok_or_else(|| "Invalid shortcut plan request JSON".to_string())?;
+        let v: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|_| "Invalid shortcut plan request JSON".to_string())?;
+        let platform = crate::windows::shortcuts::PlatformKind::parse(
+            v.get("platform").and_then(|p| p.as_str()).unwrap_or(""),
+        );
+        let launcher_hotkey = v.get("launcherHotkey").and_then(|s| s.as_str());
+        let occupied: Vec<crate::windows::shortcuts::OccupiedShortcut> = v
+            .get("occupied")
+            .cloned()
+            .and_then(|raw| serde_json::from_value(raw).ok())
+            .unwrap_or_default();
+        // SAFETY: non-null core from keyriven_core_new; access serialized.
+        let core = unsafe { &*core };
+        let session = lock_session(core);
+        let shortcuts = session
+            .wm()
+            .plan_shortcuts(platform, launcher_hotkey, &occupied);
+        Ok(serde_json::json!({"ok": true, "shortcuts": shortcuts}))
+    }));
+    ok_or_error_json(outcome.unwrap_or_else(|_| Err("Shortcut planning failed".to_string())))
+}
+
+/// Plan one window action (`focus`, `minimize`, `close`, halves, quarters,
+/// `maximize`, `center`, `restore`, `next_monitor`). Returns
+/// `{"ok":true,"plan":{...}}` or `{"ok":false,"error":"..."}`.
+///
+/// # Safety
+/// `core` must be NULL or live; `request_json` must be valid UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn keyriven_core_wm_plan_action(
+    core: *mut KeyrivenCore,
+    request_json: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<serde_json::Value, String> {
+        if core.is_null() {
+            return Err("Shared core is unavailable".to_string());
+        }
+        let text = cstr_to_string(request_json)
+            .ok_or_else(|| "Invalid window action request JSON".to_string())?;
+        let v: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|_| "Invalid window action request JSON".to_string())?;
+        let action_raw = v.get("action").and_then(|s| s.as_str()).unwrap_or("");
+        let action = crate::windows::model::WindowAction::parse(action_raw)
+            .ok_or_else(|| format!("Unknown window action '{action_raw}'."))?;
+        let window_id = v.get("windowId").and_then(|s| s.as_str());
+        // SAFETY: non-null core from keyriven_core_new; access serialized.
+        let core = unsafe { &*core };
+        let mut session = lock_session(core);
+        let plan = session.wm_mut().plan_action(window_id, action)?;
+        Ok(serde_json::json!({"ok": true, "plan": plan}))
+    }));
+    ok_or_error_json(outcome.unwrap_or_else(|_| Err("Window action planning failed".to_string())))
+}
+
+/// Drive the MRU window switcher state machine. Request JSON:
+/// `{"op":"begin"|"step"|"sync"|"release"|"cancel","reverse":false}`.
+///
+/// # Safety
+/// `core` must be NULL or live; `request_json` must be valid UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn keyriven_core_wm_switcher(
+    core: *mut KeyrivenCore,
+    request_json: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<serde_json::Value, String> {
+        if core.is_null() {
+            return Err("Shared core is unavailable".to_string());
+        }
+        let text = cstr_to_string(request_json)
+            .ok_or_else(|| "Invalid switcher request JSON".to_string())?;
+        let v: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|_| "Invalid switcher request JSON".to_string())?;
+        let op = v.get("op").and_then(|s| s.as_str()).unwrap_or("");
+        let reverse = v.get("reverse").and_then(|b| b.as_bool()).unwrap_or(false);
+        // SAFETY: non-null core from keyriven_core_new; access serialized.
+        let core = unsafe { &*core };
+        let mut session = lock_session(core);
+        match op {
+            "begin" => Ok(serde_json::json!({"ok": true, "view": session.wm_mut().switcher_begin(reverse)})),
+            "step" => Ok(serde_json::json!({"ok": true, "view": session.wm_mut().switcher_step(reverse)})),
+            "sync" => Ok(serde_json::json!({"ok": true, "view": session.wm_mut().switcher_sync()})),
+            "release" => Ok(serde_json::json!({"ok": true, "decision": session.wm_mut().switcher_release()})),
+            "cancel" => Ok(serde_json::json!({"ok": true, "decision": session.wm_mut().switcher_cancel()})),
+            _ => Err(format!("Unknown switcher operation '{op}'.")),
+        }
+    }));
+    ok_or_error_json(outcome.unwrap_or_else(|_| Err("Window switcher failed".to_string())))
+}
+
+/// Capability-aware contextual actions for one live window id.
+///
+/// # Safety
+/// `core` must be NULL or live; `window_id` must be valid UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn keyriven_core_wm_context_actions(
+    core: *mut KeyrivenCore,
+    window_id: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<serde_json::Value, String> {
+        if core.is_null() {
+            return Err("Shared core is unavailable".to_string());
+        }
+        let id = cstr_to_string(window_id).ok_or_else(|| "Invalid window id".to_string())?;
+        // SAFETY: non-null core from keyriven_core_new; access serialized.
+        let core = unsafe { &*core };
+        let session = lock_session(core);
+        let actions = session.wm().context_actions(&id)?;
+        Ok(serde_json::json!({"ok": true, "actions": actions}))
+    }));
+    ok_or_error_json(
+        outcome.unwrap_or_else(|_| Err("Window context actions unavailable".to_string())),
+    )
+}
+
+/// Search eligible MRU-ordered windows by title or app name. Request JSON:
+/// `{"query":"...","maxResults":8}`.
+///
+/// # Safety
+/// `core` must be NULL or live; `request_json` must be NULL or valid UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn keyriven_core_wm_search(
+    core: *mut KeyrivenCore,
+    request_json: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<serde_json::Value, String> {
+        if core.is_null() {
+            return Err("Shared core is unavailable".to_string());
+        }
+        let (query, limit) = match cstr_to_string(request_json) {
+            Some(text) if !text.trim().is_empty() => {
+                let v: serde_json::Value = serde_json::from_str(&text)
+                    .map_err(|_| "Invalid window search request JSON".to_string())?;
+                (
+                    v.get("query")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    v.get("maxResults").and_then(|n| n.as_u64()).unwrap_or(8) as usize,
+                )
+            }
+            _ => (String::new(), 8),
+        };
+        // SAFETY: non-null core from keyriven_core_new; access serialized.
+        let core = unsafe { &*core };
+        let session = lock_session(core);
+        let results = session.wm().search(&query, limit);
+        Ok(serde_json::json!({"ok": true, "results": results}))
+    }));
+    ok_or_error_json(outcome.unwrap_or_else(|_| Err("Window search failed".to_string())))
+}
+
 trait ResponseJson {
     fn to_string_json(&self) -> String;
 }
@@ -1036,5 +1377,96 @@ mod tests {
             let _ = std::fs::remove_file(&usage);
             let _ = dir;
         }
+    }
+
+    #[test]
+    fn ffi_window_management_roundtrip_and_title_privacy() {
+        let dir = std::env::temp_dir().join(format!(
+            "keyriven-core-ffi-wm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let usage = dir.join("usage.json");
+        let usage_c = c(usage.to_str().unwrap());
+        let core = unsafe { keyriven_core_new(usage_c.as_ptr()) };
+        assert!(!core.is_null());
+
+        let platform_req = c(r#"{"platform":"macos","accessibilityGranted":true}"#);
+        let caps = owned_value(unsafe { keyriven_core_wm_capabilities(core, platform_req.as_ptr()) });
+        assert_eq!(caps["ok"], true);
+        assert_eq!(caps["capabilities"]["platform"], "macos");
+
+        let get_res = owned_value(unsafe { keyriven_core_wm_settings_get(core, platform_req.as_ptr()) });
+        assert_eq!(get_res["ok"], true);
+        assert_eq!(get_res["settings"]["enabled"], false);
+        assert_eq!(get_res["settings"]["shortcuts"]["switcher_next"], "option+tab");
+
+        let set_req = c(&json!({
+            "enabled": true,
+            "shortcuts": {
+                "switcher_next": "option+tab",
+                "switcher_prev": "option+shift+tab",
+                "snap_left": "ctrl+alt+left",
+                "snap_right": "ctrl+alt+right",
+                "maximize": "ctrl+alt+up",
+                "restore": "ctrl+alt+down"
+            },
+            "includeMinimizedInSwitcher": true
+        })
+        .to_string());
+        let set_res = owned_value(unsafe { keyriven_core_wm_settings_set(core, set_req.as_ptr()) });
+        assert_eq!(set_res["ok"], true);
+
+        let snap = c(&json!({
+            "windows": [
+                {"id":"w1","pid":10,"appName":"Safari","title":"Private Tab Title","frame":{"x":100,"y":60,"width":900,"height":700},"monitorId":"m1","active":true,"normal":true},
+                {"id":"w2","pid":20,"appName":"Notes","title":"Scratch","frame":{"x":200,"y":80,"width":600,"height":500},"monitorId":"m1","active":false,"normal":true},
+                {"id":"self","pid":99,"appName":"Keyriven","title":"Keyriven","frame":{"x":0,"y":0,"width":680,"height":424},"monitorId":"m1","active":false,"normal":true}
+            ],
+            "monitors": [
+                {"id":"m1","name":"Built-in","frame":{"x":0,"y":0,"width":1440,"height":900},"workArea":{"x":0,"y":24,"width":1440,"height":876},"scaleFactor":2.0,"primary":true}
+            ],
+            "activeWindowId": "w1",
+            "selfPid": 99
+        })
+        .to_string());
+        let snap_res = owned_value(unsafe { keyriven_core_wm_set_snapshot(core, snap.as_ptr()) });
+        assert_eq!(snap_res["ok"], true);
+        assert_eq!(snap_res["windowCount"], 2);
+
+        let search_win = search(core, &json!({"query": ":private", "now": 1_760_000_000u64}));
+        assert_eq!(search_win["mode"], "window");
+        assert_eq!(search_win["results"][0]["kind"], "window");
+        assert_eq!(search_win["results"][0]["value"], "w1");
+
+        let plan_req = c(r#"{"windowId":"w1","action":"snap_left"}"#);
+        let plan_res = owned_value(unsafe { keyriven_core_wm_plan_action(core, plan_req.as_ptr()) });
+        assert_eq!(plan_res["ok"], true);
+        assert_eq!(plan_res["plan"]["targetFrame"]["width"], 720);
+
+        let begin = c(r#"{"op":"begin","reverse":false}"#);
+        let sw_view = owned_value(unsafe { keyriven_core_wm_switcher(core, begin.as_ptr()) });
+        assert_eq!(sw_view["view"]["selectedId"], "w2");
+
+        let release = c(r#"{"op":"release"}"#);
+        let sw_rel = owned_value(unsafe { keyriven_core_wm_switcher(core, release.as_ptr()) });
+        assert_eq!(sw_rel["decision"]["status"], "activate");
+        assert_eq!(sw_rel["decision"]["windowId"], "w2");
+
+        let ctx_id = c("w1");
+        let ctx_res = owned_value(unsafe { keyriven_core_wm_context_actions(core, ctx_id.as_ptr()) });
+        assert_eq!(ctx_res["ok"], true);
+        assert!(ctx_res["actions"].as_array().unwrap().len() >= 10);
+
+        let wm_disk = std::fs::read_to_string(usage.with_file_name("window-management.json")).unwrap();
+        assert!(!wm_disk.contains("Private Tab Title"));
+        assert!(!wm_disk.contains("Safari"));
+
+        unsafe { keyriven_core_free(core) };
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

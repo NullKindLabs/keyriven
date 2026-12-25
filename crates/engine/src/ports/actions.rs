@@ -79,6 +79,23 @@ pub fn context_actions(
             make_action("clear_clipboard", "Clear history…"),
         ],
         KIND_COMMAND if action == ACTION_OPEN_COMMAND => vec![make_action("open_command", "Open")],
+        KIND_WINDOW if action == ACTION_FOCUS_WINDOW => vec![
+            make_action("focus_window", "Focus window"),
+            make_action("minimize_window", "Minimize window"),
+            make_action("close_window", "Close window"),
+            make_action("snap_left", "Snap left half"),
+            make_action("snap_right", "Snap right half"),
+            make_action("snap_top", "Snap top half"),
+            make_action("snap_bottom", "Snap bottom half"),
+            make_action("snap_top_left", "Snap top-left quarter"),
+            make_action("snap_top_right", "Snap top-right quarter"),
+            make_action("snap_bottom_left", "Snap bottom-left quarter"),
+            make_action("snap_bottom_right", "Snap bottom-right quarter"),
+            make_action("maximize", "Maximize"),
+            make_action("center", "Center"),
+            make_action("restore", "Restore"),
+            make_action("next_monitor", "Move to next monitor"),
+        ],
         _ => Vec::new(),
     }
 }

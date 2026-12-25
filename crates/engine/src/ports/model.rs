@@ -8,6 +8,7 @@ pub const KIND_SNIPPET: &str = "snippet";
 pub const KIND_QUICKLINK: &str = "quicklink";
 pub const KIND_CLIPBOARD: &str = "clipboard";
 pub const KIND_COMMAND: &str = "command";
+pub const KIND_WINDOW: &str = "window";
 pub const KIND_HINT: &str = "hint";
 
 /// Built-in Keyriven Monitor launcher command catalog id. On an empty query
@@ -21,6 +22,7 @@ pub const ACTION_OPEN_FILE: &str = "open_file";
 pub const ACTION_ASK_AI: &str = "ask_ai";
 pub const ACTION_OPEN_URL: &str = "open_url";
 pub const ACTION_OPEN_COMMAND: &str = "open_command";
+pub const ACTION_FOCUS_WINDOW: &str = "focus_window";
 pub const ACTION_COPY: &str = "copy";
 pub const ACTION_NONE: &str = "none";
 
@@ -30,6 +32,7 @@ pub const MODE_FILE_ONLY: &str = "file_only";
 pub const MODE_AI: &str = "ai";
 pub const MODE_SNIPPET: &str = "snippet";
 pub const MODE_CLIPBOARD: &str = "clipboard";
+pub const MODE_WINDOW: &str = "window";
 pub const MODE_HINT: &str = "hint";
 pub const MODE_ERROR: &str = "error";
 
