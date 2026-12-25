@@ -175,6 +175,24 @@ public struct CoreWindowCommandPlan: Codable, Equatable {
     public var targetScale: Double?
     public var unmaximize: Bool?
     public var unminimize: Bool?
+
+    public init(
+        kind: String,
+        windowId: String,
+        targetFrame: CoreRect? = nil,
+        targetMonitorId: String? = nil,
+        targetScale: Double? = nil,
+        unmaximize: Bool? = nil,
+        unminimize: Bool? = nil
+    ) {
+        self.kind = kind
+        self.windowId = windowId
+        self.targetFrame = targetFrame
+        self.targetMonitorId = targetMonitorId
+        self.targetScale = targetScale
+        self.unmaximize = unmaximize
+        self.unminimize = unminimize
+    }
 }
 
 public struct CoreSwitcherView: Codable, Equatable {

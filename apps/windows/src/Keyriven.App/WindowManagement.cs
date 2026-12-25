@@ -61,7 +61,7 @@ public sealed class Win32WindowAdapter
     {
         var list = new List<CoreMonitorInfo>();
         var idx = 0;
-        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (hMon, _, _, _) =>
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (IntPtr hMon, IntPtr _, ref NativeMethods.RECT _, IntPtr _) =>
         {
             var info = new NativeMethods.MONITORINFO { cbSize = Marshal.SizeOf<NativeMethods.MONITORINFO>() };
             if (NativeMethods.GetMonitorInfo(hMon, ref info))
