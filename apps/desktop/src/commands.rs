@@ -38,6 +38,13 @@ pub const COMMANDS: &[BuiltinCommand] = &[
         prefix: "!",
         alias: "sn",
     },
+    BuiltinCommand {
+        id: "command:windows",
+        title: "Windows",
+        subtitle: "Command · Search and manage open windows (win or :)",
+        prefix: ":",
+        alias: "win",
+    },
 ];
 
 /// Score one command for a plain local query. Exact aliases (`cb`/`sn`) are
@@ -127,7 +134,7 @@ pub fn rank_commands<'a>(
             .then_with(|| a.2.title.to_lowercase().cmp(&b.2.title.to_lowercase()))
             .then_with(|| a.2.id.cmp(b.2.id))
     });
-    scored.truncate(limit.min(2));
+    scored.truncate(limit.min(COMMANDS.len()));
     scored
 }
 

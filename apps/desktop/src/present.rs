@@ -15,6 +15,7 @@ use crate::search::{
 use crate::settings::{normalize_alias, FavoriteRef, QuickLink};
 use crate::snippets::{expand_snippet, snippet_preview, Snippet};
 use crate::usage::UsageStore;
+use crate::window_mgmt::{filter_windows, WmWindow};
 
 pub const MAX_APP_ROWS: usize = 8;
 pub const MAX_QUICKLINK_ROWS_EMPTY: usize = 6;
@@ -58,6 +59,13 @@ pub enum RowKind {
         title: String,
         subtitle: String,
         prefix: String,
+    },
+    Window {
+        id: String,
+        title: String,
+        app_name: String,
+        minimized: bool,
+        maximized: bool,
     },
     Engine(EngineItem),
     AiSubmit,
@@ -224,10 +232,50 @@ fn local_rows(query: &str, ctx: &RowContext<'_>, rows: &mut Vec<RowKind>) {
 /// plain engine search, `?` is local BYOK AI submitted only on Enter, `!`
 /// expands local snippets and `~` searches local clipboard history.
 pub fn compute_rows(ctx: &RowContext<'_>) -> Vec<RowKind> {
+    compute_rows_with_windows(ctx, false, &[], None)
+}
+
+pub fn compute_rows_with_windows(
+    ctx: &RowContext<'_>,
+    wm_enabled: bool,
+    wm_windows: &[WmWindow],
+    wm_notice: Option<&str>,
+) -> Vec<RowKind> {
     let query = ctx.query;
     let q = query.trim();
     let mut rows: Vec<RowKind> = Vec::new();
     match route(query) {
+        Route::Window => {
+            if !wm_enabled {
+                rows.push(RowKind::Status(
+                    "Window management is off — enable optional window management in Settings (Ctrl+,)"
+                        .to_string(),
+                ));
+            } else {
+                let rest = query.trim().strip_prefix(':').unwrap_or("").trim();
+                let matches = filter_windows(rest, wm_windows, MAX_APP_ROWS);
+                if matches.is_empty() {
+                    let message = if let Some(notice) = wm_notice {
+                        notice.to_string()
+                    } else if rest.is_empty() {
+                        "No eligible open windows found".to_string()
+                    } else {
+                        "No matching open windows — search by title or app name".to_string()
+                    };
+                    rows.push(RowKind::Status(message));
+                } else {
+                    for win in matches {
+                        rows.push(RowKind::Window {
+                            id: win.id,
+                            title: win.title,
+                            app_name: win.app_name,
+                            minimized: win.minimized,
+                            maximized: win.maximized,
+                        });
+                    }
+                }
+            }
+        }
         Route::Ai => {
             if ai_question(query).is_some() {
                 if ctx.ai_pending {
@@ -373,6 +421,17 @@ pub fn compute_rows(ctx: &RowContext<'_>) -> Vec<RowKind> {
         }
         Route::Local => {
             local_rows(q, ctx, &mut rows);
+            if wm_enabled && !q.is_empty() {
+                for win in filter_windows(q, wm_windows, 3) {
+                    rows.push(RowKind::Window {
+                        id: win.id,
+                        title: win.title,
+                        app_name: win.app_name,
+                        minimized: win.minimized,
+                        maximized: win.maximized,
+                    });
+                }
+            }
         }
     }
     if rows.is_empty() {
@@ -394,6 +453,7 @@ pub enum EnterAction {
     Review,
     AskAi,
     ViewAnswer,
+    FocusWindow,
 }
 
 impl EnterAction {
@@ -405,6 +465,7 @@ impl EnterAction {
             EnterAction::Review => "Review",
             EnterAction::AskAi => "Ask AI",
             EnterAction::ViewAnswer => "View answer",
+            EnterAction::FocusWindow => "Focus",
         }
     }
 
@@ -417,6 +478,7 @@ impl EnterAction {
             EnterAction::Review => Some("Review"),
             EnterAction::AskAi => Some("AI"),
             EnterAction::ViewAnswer => Some("AI"),
+            EnterAction::FocusWindow => Some("Window"),
         }
     }
 }
@@ -614,6 +676,45 @@ pub fn row_copy(kind: &RowKind, apps: &[AppEntry]) -> RowCopy {
                 accessible: accessible_label(title, Some(subtitle), meta, action),
                 title: title.clone(),
                 subtitle: Some(subtitle.clone()),
+                subtitle_wrap: false,
+                meta,
+                action,
+            }
+        }
+        RowKind::Window {
+            title,
+            app_name,
+            minimized,
+            maximized,
+            ..
+        } => {
+            let display_title = if !title.trim().is_empty() {
+                title.clone()
+            } else if !app_name.trim().is_empty() {
+                app_name.clone()
+            } else {
+                "Untitled window".to_string()
+            };
+            let mut parts = vec!["Window".to_string()];
+            if !app_name.trim().is_empty() {
+                parts.push(app_name.trim().to_string());
+            }
+            if *minimized {
+                parts.push("minimized".to_string());
+            } else if *maximized {
+                parts.push("maximized".to_string());
+            }
+            let subtitle = parts.join(" · ");
+            let meta = EnterAction::FocusWindow.meta();
+            let action = Some(EnterAction::FocusWindow);
+            RowCopy {
+                icon: RowIcon::Symbolic {
+                    candidates: &["preferences-system-windows-symbolic", "window-new-symbolic"],
+                    fallback: "▢".to_string(),
+                },
+                accessible: accessible_label(&display_title, Some(&subtitle), meta, action),
+                title: display_title,
+                subtitle: Some(subtitle),
                 subtitle_wrap: false,
                 meta,
                 action,
@@ -817,6 +918,23 @@ pub fn context_actions(
             id: "open_command",
             label: "Open",
         }],
+        RowKind::Window { .. } => vec![
+            ContextAction { id: "focus_window", label: "Focus window" },
+            ContextAction { id: "minimize_window", label: "Minimize window" },
+            ContextAction { id: "close_window", label: "Close window" },
+            ContextAction { id: "snap_left", label: "Snap left half" },
+            ContextAction { id: "snap_right", label: "Snap right half" },
+            ContextAction { id: "snap_top", label: "Snap top half" },
+            ContextAction { id: "snap_bottom", label: "Snap bottom half" },
+            ContextAction { id: "snap_top_left", label: "Snap top-left quarter" },
+            ContextAction { id: "snap_top_right", label: "Snap top-right quarter" },
+            ContextAction { id: "snap_bottom_left", label: "Snap bottom-left quarter" },
+            ContextAction { id: "snap_bottom_right", label: "Snap bottom-right quarter" },
+            ContextAction { id: "maximize", label: "Maximize" },
+            ContextAction { id: "center", label: "Center" },
+            ContextAction { id: "restore", label: "Restore" },
+            ContextAction { id: "next_monitor", label: "Move to next monitor" },
+        ],
         RowKind::Engine(item) => match item.action {
             Action::Copy => vec![ContextAction {
                 id: "copy",
@@ -910,6 +1028,11 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         key: "~",
         title: "Local clipboard history",
         example: "~ report",
+    },
+    HelpEntry {
+        key: ":",
+        title: "Open windows (opt-in)",
+        example: ":firefox",
     },
 ];
 
@@ -1360,7 +1483,7 @@ mod tests {
 
     #[test]
     fn help_entries_cover_every_prefix_with_real_examples() {
-        for prefix in ["/", "=", ">", "@", "?", "!", "~"] {
+        for prefix in ["/", "=", ">", "@", "?", "!", "~", ":"] {
             let entry = HELP_ENTRIES
                 .iter()
                 .find(|e| e.key == prefix)
@@ -1368,7 +1491,7 @@ mod tests {
             assert!(entry.example.starts_with(prefix));
             assert!(!entry.title.is_empty());
         }
-        assert_eq!(HELP_ENTRIES.len(), 7);
+        assert_eq!(HELP_ENTRIES.len(), 8);
         assert!(HELP_SHORTCUTS
             .iter()
             .any(|s| s.keycap == "Esc" && s.label == "Close"));
@@ -1548,6 +1671,49 @@ mod tests {
         };
         let note = compute_rows(&wayland_empty);
         assert!(matches!(&note[0], RowKind::Status(text) if text.contains("Wayland")));
+    }
+
+    #[test]
+    fn window_route_and_context_actions_are_opt_in_and_safe() {
+        let usage = UsageStore::default();
+        let base = RowContext {
+            query: ":code",
+            apps: &[],
+            usage: &usage,
+            quicklinks: &[],
+            snippets: &[],
+            favorites: &[],
+            clipboard_entries: &[],
+            clipboard_enabled: false,
+            clipboard_paused: false,
+            clipboard_background_available: true,
+            clipboard_retention_days: 7,
+            now: 1_760_000_000,
+            date: "2026-12-22",
+            engine_items: &[],
+            engine_pending: false,
+            engine_notice: None,
+            ai_pending: false,
+        };
+        let off = compute_rows_with_windows(&base, false, &[], None);
+        assert!(matches!(&off[0], RowKind::Status(msg) if msg.contains("off")));
+
+        let wins = vec![WmWindow {
+            id: "w1".to_string(),
+            pid: Some(42),
+            app_name: "Code".to_string(),
+            title: "geometry.rs".to_string(),
+            ..Default::default()
+        }];
+        let on = compute_rows_with_windows(&base, true, &wins, None);
+        assert!(matches!(&on[0], RowKind::Window { id, .. } if id == "w1"));
+        let copy = row_copy(&on[0], &[]);
+        assert_eq!(copy.action, Some(EnterAction::FocusWindow));
+        let actions = context_actions(&on[0], &[], &[]);
+        assert!(actions.iter().any(|a| a.id == "focus_window"));
+        assert!(actions.iter().any(|a| a.id == "minimize_window"));
+        assert!(actions.iter().any(|a| a.id == "close_window"));
+        assert!(actions.iter().any(|a| a.id == "next_monitor"));
     }
 
     #[test]

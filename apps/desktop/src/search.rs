@@ -25,6 +25,8 @@ pub enum Route {
     Snippet,
     /// `~` prefix: local clipboard history search. Never leaves the machine.
     Clipboard,
+    /// `:` prefix: open-window search and management.
+    Window,
 }
 
 /// Decide routing from the first character. `?` queries are never routed to
@@ -36,6 +38,7 @@ pub fn route(query: &str) -> Route {
         Some('?') => Route::Ai,
         Some('!') => Route::Snippet,
         Some('~') => Route::Clipboard,
+        Some(':') => Route::Window,
         Some('=') | Some('>') | Some('@') => Route::Engine,
         Some('/') => Route::EnginePlain,
         _ => Route::Local,
@@ -66,7 +69,7 @@ pub fn engine_query(query: &str) -> Option<&str> {
     match route(query) {
         Route::Engine => Some(query),
         Route::EnginePlain => plain_engine_query(query),
-        Route::Local | Route::Ai | Route::Snippet | Route::Clipboard => None,
+        Route::Local | Route::Ai | Route::Snippet | Route::Clipboard | Route::Window => None,
     }
 }
 
@@ -309,6 +312,7 @@ mod tests {
         assert_eq!(route("?what is this"), Route::Ai);
         assert_eq!(route("!sig"), Route::Snippet);
         assert_eq!(route("~clip"), Route::Clipboard);
+        assert_eq!(route(":firefox"), Route::Window);
         assert_eq!(route(""), Route::Local);
     }
 
@@ -352,6 +356,7 @@ mod tests {
         assert_eq!(engine_query("?what is this"), None);
         assert_eq!(engine_query("!sig"), None);
         assert_eq!(engine_query("~clip"), None);
+        assert_eq!(engine_query(":firefox"), None);
         assert_eq!(engine_query(""), None);
         assert_eq!(plain_engine_query("report.txt"), None);
     }

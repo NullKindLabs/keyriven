@@ -32,6 +32,20 @@ jobs:
       - name: Test shortcut setup script
         run: ./scripts/test-shortcut.sh
 
+      - name: Validate shared core header sync and GNOME window-bridge metadata
+        run: |
+          cmp crates/engine/include/keyriven_core.h \
+              apps/macos/Sources/CKeyrivenCore/include/keyriven_core.h
+          python3 -c "
+          import json, re, xml.etree.ElementTree as ET
+          ext = 'apps/desktop/gnome-shell-extension/keyriven-window-bridge@keyriven.github.io'
+          m = json.load(open(ext + '/metadata.json'))
+          assert m['uuid'] == 'keyriven-window-bridge@keyriven.github.io'
+          js = open(ext + '/extension.js').read()
+          xml = re.search(r'IFACE_XML = \`(.*?)\`;', js, re.S).group(1)
+          ET.fromstring(xml)
+          "
+
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:

@@ -41,7 +41,11 @@ cargo build --release
 ```
 
 The binary is `target/release/keyriven-engine` (or `target/debug/keyriven-engine`).
-It has no command-line arguments; configure it with files/environment described
+With no arguments it serves the JSON Lines protocol described below. It also
+exposes `--wm-rpc` (newline-delimited JSON RPC for Linux optional window
+management) and `--wm-action <action> [--window-id <id>]` for one-shot
+window actions; see [`window-management.md`](window-management.md). Configure
+the JSON Lines engine with files/environment described
 below. A development iteration uses `cargo test` which also builds and runs the
 mock MCP fixture tests.
 

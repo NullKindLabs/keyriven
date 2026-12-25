@@ -65,6 +65,7 @@ public enum CoreResultKind: String {
     case quicklink
     case clipboard
     case command
+    case window
     case hint
 }
 
@@ -74,6 +75,7 @@ public enum CoreAction: String {
     case askAi = "ask_ai"
     case openUrl = "open_url"
     case openCommand = "open_command"
+    case focusWindow = "focus_window"
     case copy
     case none
 }
@@ -561,6 +563,10 @@ public final class KeyrivenCore {
 
     deinit {
         keyriven_core_free(handle)
+    }
+
+    func withRawHandle<T>(_ body: (OpaquePointer) -> T) -> T {
+        body(handle)
     }
 
     public func setCatalog(_ apps: [CoreApp]) throws {

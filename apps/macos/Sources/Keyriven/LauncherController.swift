@@ -33,6 +33,9 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
     /// Invoked when the built-in "Keyriven Monitor" launcher command is chosen.
     var onOpenMonitor: (() -> Void)?
 
+    /// Optional coordinator providing native window snapshots and actions.
+    weak var windowManager: WindowManagementCoordinator?
+
     /// Native open seam used by activation; tests can replace it to observe
     /// ordinary app/file launches without invoking NSWorkspace.
     var openPath: (String) -> Bool = { SystemIntegration.open(path: $0) }
@@ -375,7 +378,15 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
 
     func openContextActionPanel() {
         guard let result = selectedResult, result.actionable else { return }
-        let actions = core.contextActions(for: result, favorite: isFavorite(result))
+        let actions: [CoreContextAction]
+        if result.resultKind == .window {
+            let wmActions = (try? core.wmContextActions(windowId: result.value)) ?? []
+            actions = wmActions.filter(\.enabled).map {
+                CoreContextAction(id: $0.id, label: $0.label, kind: $0.kind)
+            }
+        } else {
+            actions = core.contextActions(for: result, favorite: isFavorite(result))
+        }
         guard !actions.isEmpty else {
             NSSound.beep()
             return
@@ -499,9 +510,37 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
             }
         case "clear_clipboard":
             confirmClearClipboardHistory()
+        case "focus_window", "minimize_window", "close_window",
+             "snap_left", "snap_right", "snap_top", "snap_bottom",
+             "snap_top_left", "snap_top_right", "snap_bottom_left", "snap_bottom_right",
+             "maximize", "center", "restore", "next_monitor":
+            guard result.resultKind == .window else { return }
+            if let error = windowManager?.performAction(windowId: result.value, action: action.kind) {
+                presentWindowActionFailure(error)
+            } else {
+                hidePalette()
+            }
         default:
             break
         }
+    }
+
+    private func presentWindowActionFailure(_ message: String) {
+        alertActive = true
+        defer {
+            alertActive = false
+            if window.isVisible {
+                NSApp.activate(ignoringOtherApps: true)
+                window.makeKeyAndOrderFront(nil)
+                window.makeFirstResponder(searchField)
+            }
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Window action unavailable"
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
     }
 
     private func clipboardEntryID(_ result: CoreResult) -> String? {
@@ -736,6 +775,9 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
         suppressTextChanges = true
         searchField.stringValue = ""
         suppressTextChanges = false
+        if let wm = windowManager, wm.settingsAndDefaults()?.settings.enabled == true {
+            _ = wm.refreshSnapshot()
+        }
         centerOnActiveScreen()
         refreshForCurrentQuery(preservingSelection: false)
         activateAndFocusPalette()
@@ -1191,6 +1233,8 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
                     add("↵", "Open link")
                 case .openCommand:
                     add("↵", "Open command")
+                case .focusWindow:
+                    add("↵", "Focus window")
                 case .askAi:
                     add("↵", "Ask AI")
                 case .copy:
@@ -1269,6 +1313,12 @@ final class LauncherController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
             }
         case .openCommand:
             openCommand(result)
+        case .focusWindow:
+            if let error = windowManager?.performAction(windowId: result.value, action: "focus_window") {
+                presentWindowActionFailure(error)
+            } else {
+                hidePalette()
+            }
         case .askAi:
             submitAi(question: result.value)
         case .copy:

@@ -45,6 +45,12 @@ final class IconProvider {
             .withSymbolConfiguration(configuration)
     }()
 
+    private lazy var windowImage: NSImage? = {
+        let configuration = NSImage.SymbolConfiguration(pointSize: 17, weight: .medium)
+        return NSImage(systemSymbolName: "macwindow", accessibilityDescription: "Window")?
+            .withSymbolConfiguration(configuration)
+    }()
+
     private lazy var clipboardImage: NSImage? = {
         let configuration = NSImage.SymbolConfiguration(pointSize: 17, weight: .medium)
         return NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: "Clipboard")?
@@ -73,6 +79,8 @@ final class IconProvider {
             return clipboardImage
         case .command:
             return commandImage
+        case .window:
+            return windowImage
         case .app, .file:
             return fileSystemIcon(for: result)
         }

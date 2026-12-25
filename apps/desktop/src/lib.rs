@@ -17,3 +17,4 @@ pub mod snippets;
 pub mod theme;
 pub mod ui;
 pub mod usage;
+pub mod window_mgmt;

@@ -441,6 +441,7 @@ public sealed class LauncherViewModel : INotifyPropertyChanged
                 "quicklink" => "↗",
                 "clipboard" => "≡",
                 "command" => ">",
+                "window" => "▢",
                 "hint" => "i",
                 _ => string.Empty,
             };
@@ -486,6 +487,7 @@ public sealed class LauncherViewModel : INotifyPropertyChanged
                 "ask_ai" => "Enter Ask AI",
                 "open_url" => "Enter Open link",
                 "open_command" => "Enter Open command",
+                "focus_window" => "Enter Focus window",
                 "copy" => "Enter Copy result",
                 _ => string.Empty,
             };
@@ -493,7 +495,7 @@ public sealed class LauncherViewModel : INotifyPropertyChanged
             {
                 parts.Add(actionHint);
             }
-            if (KeyrivenCoreBridge.ContextActions(current, IsFavorite(current)).Count > 0)
+            if (current.Kind == "window" || KeyrivenCoreBridge.ContextActions(current, IsFavorite(current)).Count > 0)
             {
                 parts.Add("Tab Actions");
             }
