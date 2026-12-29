@@ -252,6 +252,13 @@ mod tests {
             closable: true,
             minimizable: true,
             is_self: false,
+            app_id: None,
+            workspace_ids: Vec::new(),
+            on_all_workspaces: false,
+            hidden: false,
+            fullscreen: false,
+            window_kind: None,
+            display_name: None,
         }
     }
 

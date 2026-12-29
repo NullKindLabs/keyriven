@@ -10,12 +10,35 @@ use crate::windows::model::{MonitorInfo, WindowCommandPlan, WindowInfo, WindowSn
 use std::process::Command;
 
 pub const GNOME_BRIDGE_DEST: &str = "io.github.prakhar-1005.keyriven.WindowBridge";
-pub const GNOME_BRIDGE_PATH: &str = "/io/github/prakhar-1005/keyriven/WindowBridge";
-pub const GNOME_BRIDGE_IFACE: &str = "io.github.prakhar-1005.keyriven.WindowBridge";
+pub const GNOME_BRIDGE_PATH: &str = "/io/github/prakhar_1005/keyriven/WindowBridge";
+pub const GNOME_BRIDGE_IFACE: &str = "io.github.prakhar_1005.keyriven.WindowBridge";
 
 /// Seam for `gdbus call` execution so unit tests can mock DBus replies cleanly.
 pub trait GdbusRunner {
     fn call(&self, method: &str, args: &[String]) -> Result<String, String>;
+}
+
+/// Encode a Rust string as a safe single-quoted GVariant string literal for `gdbus call`.
+pub fn encode_gvariant_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                for u in c.encode_utf8(&mut [0; 4]).bytes() {
+                    out.push_str(&format!("\\x{u:02x}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
 }
 
 pub struct ProcessGdbus;
@@ -97,6 +120,39 @@ impl<R: GdbusRunner> GnomeWaylandAdapter<R> {
     }
 
     pub fn probe_capabilities(&self) -> CapabilityReport {
+        // Prefer v2 GetCapabilities handshake, falling back to v1 Ping.
+        if let Ok(out) = self.runner.call("GetCapabilities", &[]) {
+            if let Some(json_str) = parse_gdbus_string(&out) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_str) {
+                    let version = val
+                        .get("version")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("0.2.0");
+                    let thumbnails = val
+                        .get("thumbnails")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let icons = val.get("icons").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let workspaces = val
+                        .get("workspaces")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let overlay_hud = val
+                        .get("overlayHud")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    return capabilities::linux_wayland_gnome_with_features(
+                        &self.desktop,
+                        true,
+                        Some(version),
+                        thumbnails,
+                        icons,
+                        workspaces,
+                        overlay_hud,
+                    );
+                }
+            }
+        }
         match self.runner.call("Ping", &[]) {
             Ok(out) => match parse_gdbus_ping(&out) {
                 Some((true, version)) => {
@@ -108,7 +164,56 @@ impl<R: GdbusRunner> GnomeWaylandAdapter<R> {
         }
     }
 
+    pub fn configure_switcher(
+        &self,
+        config: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let payload = encode_gvariant_string(&config.to_string());
+        let out = self.runner.call("ConfigureSwitcher", &[payload])?;
+        let json_str = parse_gdbus_string(&out)
+            .ok_or_else(|| "Malformed ConfigureSwitcher response from GNOME bridge.".to_string())?;
+        let val: serde_json::Value = serde_json::from_str(&json_str)
+            .map_err(|_| "Could not decode ConfigureSwitcher response from GNOME bridge.".to_string())?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            let err = val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("ConfigureSwitcher failed.");
+            return Err(err.to_string());
+        }
+        Ok(val)
+    }
+
+    pub fn begin_switcher(&self, reverse: bool) -> Result<bool, String> {
+        let out = self
+            .runner
+            .call("BeginSwitcher", &[if reverse { "true" } else { "false" }.to_string()])?;
+        parse_gdbus_bool(&out)
+            .ok_or_else(|| "Malformed BeginSwitcher response from GNOME bridge.".to_string())
+    }
+
+    pub fn cancel_switcher(&self) -> Result<bool, String> {
+        let out = self.runner.call("CancelSwitcher", &[])?;
+        parse_gdbus_bool(&out)
+            .ok_or_else(|| "Malformed CancelSwitcher response from GNOME bridge.".to_string())
+    }
+
     pub fn snapshot(&self) -> Result<WindowSnapshot, String> {
+        // Prefer v2 GetSwitcherSnapshot which returns windows, monitors, and active workspace context.
+        if let Ok(snap_out) = self.runner.call("GetSwitcherSnapshot", &[]) {
+            if let Some(snap_json) = parse_gdbus_string(&snap_out) {
+                if let Ok(mut snap) = serde_json::from_str::<WindowSnapshot>(&snap_json) {
+                    snap.self_pid = self.self_pid;
+                    snap.physical_coordinates = false;
+                    if snap.active_window_id.is_none() {
+                        snap.active_window_id =
+                            snap.windows.iter().find(|w| w.active).map(|w| w.id.clone());
+                    }
+                    return Ok(snap);
+                }
+            }
+        }
+
         let win_out = self.runner.call("ListWindows", &[])?;
         let win_json = parse_gdbus_string(&win_out)
             .ok_or_else(|| "Malformed ListWindows response from GNOME bridge.".to_string())?;
@@ -130,6 +235,8 @@ impl<R: GdbusRunner> GnomeWaylandAdapter<R> {
             self_window_ids: Vec::new(),
             // GNOME Shell's Meta/Clutter stage reports unified logical coordinates.
             physical_coordinates: false,
+            active_workspace_ids: Vec::new(),
+            active_monitor_id: None,
         })
     }
 
@@ -224,9 +331,14 @@ mod tests {
     #[test]
     fn missing_extension_reports_extension_required() {
         let mock = MockGdbus {
-            responses: RefCell::new(vec![Err(classify_gdbus_error(
-                "Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name has no owner",
-            ))]),
+            responses: RefCell::new(vec![
+                Err(classify_gdbus_error(
+                    "Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name has no owner",
+                )),
+                Err(classify_gdbus_error(
+                    "Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name has no owner",
+                )),
+            ]),
             calls: RefCell::new(vec![]),
         };
         let adapter = GnomeWaylandAdapter::with_runner(mock, "ubuntu:GNOME".to_string(), Some(42));
@@ -245,7 +357,9 @@ mod tests {
         let gdbus_mon = format!("('{}',)", mon_json.replace('\'', "\\'"));
         let mock = MockGdbus {
             responses: RefCell::new(vec![
+                Err("UnknownMethod".to_string()),
                 Ok("(true, '0.1.0')".to_string()),
+                Err("UnknownMethod".to_string()),
                 Ok(gdbus_win),
                 Ok(gdbus_mon),
                 Ok("(true,)".to_string()),
@@ -272,8 +386,21 @@ mod tests {
             })
             .unwrap();
         let calls = adapter.runner.calls.borrow();
-        assert_eq!(calls[3].0, "UnmaximizeWindow");
-        assert_eq!(calls[4].0, "MoveResizeWindow");
-        assert_eq!(calls[4].1, vec!["101", "0", "32", "960", "1048"]);
+        assert_eq!(calls[5].0, "UnmaximizeWindow");
+        assert_eq!(calls[6].0, "MoveResizeWindow");
+        assert_eq!(calls[6].1, vec!["101", "0", "32", "960", "1048"]);
+    }
+
+    #[test]
+    fn encode_gvariant_string_escapes_special_chars() {
+        assert_eq!(encode_gvariant_string("plain"), "'plain'");
+        assert_eq!(
+            encode_gvariant_string(r#"{"k":"a'b\c\nd"}"#),
+            r#"'{"k":"a\'b\\c\\nd"}'"#
+        );
+        assert_eq!(
+            encode_gvariant_string("line1\nline2\t'q'\\"),
+            r#"'line1\nline2\t\'q\'\\'"#
+        );
     }
 }

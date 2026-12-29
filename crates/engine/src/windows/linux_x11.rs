@@ -508,11 +508,24 @@ impl X11Adapter {
         let atom_pid = session.atom("_NET_WM_PID");
         let atom_state = session.atom("_NET_WM_STATE");
         let atom_hidden = session.atom("_NET_WM_STATE_HIDDEN");
+        let atom_fullscreen = session.atom("_NET_WM_STATE_FULLSCREEN");
         let atom_max_v = session.atom("_NET_WM_STATE_MAXIMIZED_VERT");
         let atom_max_h = session.atom("_NET_WM_STATE_MAXIMIZED_HORZ");
         let atom_skip_tb = session.atom("_NET_WM_STATE_SKIP_TASKBAR");
         let atom_type = session.atom("_NET_WM_WINDOW_TYPE");
         let atom_type_normal = session.atom("_NET_WM_WINDOW_TYPE_NORMAL");
+        let atom_desktop = session.atom("_NET_WM_DESKTOP");
+        let atom_current_desktop = session.atom("_NET_CURRENT_DESKTOP");
+        let active_workspace_ids = atom_current_desktop
+            .map(|a| {
+                let vals: Vec<u32> = session
+                    .get_property_longs(session.root, a)
+                    .into_iter()
+                    .map(|v| v as u32)
+                    .collect();
+                crate::windows::linux_parse::parse_net_current_desktop(&vals)
+            })
+            .unwrap_or_default();
 
         let mut windows = Vec::new();
         for raw_win in client_ids {
@@ -556,12 +569,23 @@ impl X11Adapter {
             let extents = session.frame_extents(win);
             let frame = session.window_frame(win, extents).unwrap_or_default();
             let minimized = atom_hidden.is_some_and(|a| states.contains(&(a as c_long)));
+            let fullscreen = atom_fullscreen.is_some_and(|a| states.contains(&(a as c_long)));
             let max_v = atom_max_v.is_some_and(|a| states.contains(&(a as c_long)));
             let max_h = atom_max_h.is_some_and(|a| states.contains(&(a as c_long)));
+            let (workspace_ids, on_all_workspaces) = atom_desktop
+                .map(|a| {
+                    let vals: Vec<u32> = session
+                        .get_property_longs(win, a)
+                        .into_iter()
+                        .map(|v| v as u32)
+                        .collect();
+                    crate::windows::linux_parse::parse_net_wm_desktop(&vals)
+                })
+                .unwrap_or_default();
             let active = active_id.as_deref() == Some(id.as_str());
             let is_self = self.self_pid.is_some() && pid == self.self_pid;
 
-            let monitor_id = crate::windows::geometry::select_monitor_for_window(
+            let matched_monitor = crate::windows::geometry::select_monitor_for_window(
                 &WindowInfo {
                     id: id.clone(),
                     pid,
@@ -577,11 +601,22 @@ impl X11Adapter {
                     closable: true,
                     minimizable: true,
                     is_self,
+                    app_id: None,
+                    workspace_ids: workspace_ids.clone(),
+                    on_all_workspaces,
+                    hidden: false,
+                    fullscreen,
+                    window_kind: None,
+                    display_name: None,
                 },
                 &monitors,
-            )
-            .map(|m| m.id.clone())
-            .unwrap_or_default();
+            );
+            let monitor_id = matched_monitor
+                .map(|m| m.id.clone())
+                .unwrap_or_default();
+            let display_name = matched_monitor
+                .map(|m| m.name.clone())
+                .filter(|n| !n.trim().is_empty());
 
             windows.push(WindowInfo {
                 id,
@@ -598,6 +633,13 @@ impl X11Adapter {
                 closable: true,
                 minimizable: true,
                 is_self,
+                app_id: None,
+                workspace_ids,
+                on_all_workspaces,
+                hidden: false,
+                fullscreen,
+                window_kind: None,
+                display_name,
             });
         }
 
@@ -608,6 +650,8 @@ impl X11Adapter {
             self_pid: self.self_pid,
             self_window_ids: Vec::new(),
             physical_coordinates: true,
+            active_workspace_ids,
+            active_monitor_id: None,
         })
     }
 

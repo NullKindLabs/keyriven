@@ -19,7 +19,10 @@ pub mod shortcuts;
 use capabilities::{detect_linux_platform, CapabilityReport, OperationStatus};
 use geometry::{plan_snap_action, RestoreStore};
 use model::{SnapAction, WindowAction, WindowCommandPlan, WindowSnapshot};
-use mru::{MruTracker, SwitcherDecision, SwitcherSession, SwitcherView};
+use mru::{
+    MruTracker, SwitcherDecision, SwitcherFilterPolicy, SwitcherNavDirection, SwitcherSession,
+    SwitcherView,
+};
 use search::{search_windows, window_context_actions, ScoredWindow, WindowContextAction};
 use serde_json::{json, Value};
 use shortcuts::{
@@ -93,6 +96,27 @@ impl WindowManagerSession {
         &self.snapshot
     }
 
+    pub fn observe_focus(&mut self, window_id: &str) {
+        self.mru.observe_focus(window_id);
+    }
+
+    fn switcher_candidates<'a>(
+        mru: &MruTracker,
+        snapshot: &'a WindowSnapshot,
+        settings: &WindowSettings,
+    ) -> Vec<&'a model::WindowInfo> {
+        let policy = SwitcherFilterPolicy {
+            include_minimized: settings.include_minimized_in_switcher,
+            include_hidden: settings.advanced_switcher.include_hidden,
+            include_fullscreen: settings.advanced_switcher.include_fullscreen,
+            excluded_apps: settings.advanced_switcher.excluded_apps.clone(),
+        };
+        mru.ordered_windows(snapshot, true)
+            .into_iter()
+            .filter(|w| policy.allows(w))
+            .collect()
+    }
+
     pub fn set_snapshot(&mut self, snapshot: WindowSnapshot) {
         let live_ids: HashSet<String> = snapshot
             .eligible_windows()
@@ -103,9 +127,7 @@ impl WindowManagerSession {
         self.mru.sync_snapshot(&snapshot);
         self.snapshot = snapshot;
         if self.switcher.is_active() {
-            let ordered = self
-                .mru
-                .ordered_windows(&self.snapshot, self.settings.include_minimized_in_switcher);
+            let ordered = Self::switcher_candidates(&self.mru, &self.snapshot, &self.settings);
             let _ = self.switcher.sync(&ordered);
         }
     }
@@ -195,25 +217,60 @@ impl WindowManagerSession {
     }
 
     pub fn switcher_begin(&mut self, reverse: bool) -> SwitcherView {
-        let ordered = self
-            .mru
-            .ordered_windows(&self.snapshot, self.settings.include_minimized_in_switcher);
+        let ordered = Self::switcher_candidates(&self.mru, &self.snapshot, &self.settings);
         self.switcher
             .begin(&ordered, self.snapshot.effective_active_id(), reverse)
     }
 
     pub fn switcher_step(&mut self, reverse: bool) -> SwitcherView {
-        let ordered = self
-            .mru
-            .ordered_windows(&self.snapshot, self.settings.include_minimized_in_switcher);
+        let ordered = Self::switcher_candidates(&self.mru, &self.snapshot, &self.settings);
         self.switcher.step(&ordered, reverse)
     }
 
     pub fn switcher_sync(&mut self) -> SwitcherView {
-        let ordered = self
-            .mru
-            .ordered_windows(&self.snapshot, self.settings.include_minimized_in_switcher);
+        let ordered = Self::switcher_candidates(&self.mru, &self.snapshot, &self.settings);
         self.switcher.sync(&ordered)
+    }
+
+    pub fn switcher_select(&mut self, window_id: &str) -> SwitcherView {
+        let ordered = Self::switcher_candidates(&self.mru, &self.snapshot, &self.settings);
+        self.switcher.select(&ordered, window_id)
+    }
+
+    pub fn switcher_navigate(
+        &mut self,
+        direction: SwitcherNavDirection,
+        columns: usize,
+    ) -> SwitcherView {
+        let ordered = Self::switcher_candidates(&self.mru, &self.snapshot, &self.settings);
+        self.switcher.navigate(&ordered, direction, columns)
+    }
+
+    pub fn switcher_filter(&mut self, query: &str) -> SwitcherView {
+        let ordered = Self::switcher_candidates(&self.mru, &self.snapshot, &self.settings);
+        self.switcher.apply_filter(&ordered, query)
+    }
+
+    pub fn switcher_action(
+        &mut self,
+        action: WindowAction,
+        window_id: Option<&str>,
+    ) -> Result<WindowCommandPlan, String> {
+        if !self.switcher.is_active() {
+            return Err("No active switcher session.".to_string());
+        }
+        let target_id = match window_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => id.to_string(),
+            None => self
+                .switcher
+                .selected_id()
+                .map(str::to_string)
+                .ok_or_else(|| "No window is currently selected in the switcher.".to_string())?,
+        };
+        if !self.switcher.is_visible_candidate(&target_id) {
+            return Err("Target window is not in the visible switcher candidates.".to_string());
+        }
+        self.plan_action(Some(&target_id), action)
     }
 
     pub fn switcher_release(&mut self) -> SwitcherDecision {
@@ -292,6 +349,27 @@ impl LinuxBackend {
             Self::Unsupported(desktop) => Err(capabilities::linux_wayland_generic(desktop).summary),
         }
     }
+
+    pub fn configure_switcher(&self, config: &Value) -> Result<Value, String> {
+        match self {
+            Self::GnomeWayland(adapter) => adapter.configure_switcher(config),
+            _ => Ok(json!({"ok": false, "unsupported": true})),
+        }
+    }
+
+    pub fn begin_switcher(&self, reverse: bool) -> Result<bool, String> {
+        match self {
+            Self::GnomeWayland(adapter) => adapter.begin_switcher(reverse),
+            _ => Err("Native GNOME switcher is unavailable on this session.".to_string()),
+        }
+    }
+
+    pub fn cancel_switcher(&self) -> Result<bool, String> {
+        match self {
+            Self::GnomeWayland(adapter) => adapter.cancel_switcher(),
+            _ => Ok(false),
+        }
+    }
 }
 
 /// Default Linux window-management settings path (`$XDG_CONFIG_HOME/keyriven/window-management.json`).
@@ -347,7 +425,61 @@ pub fn handle_wm_rpc_line(
                 Err(_) => return json!({"ok": false, "error": "Invalid settings payload."}),
             };
             match session.set_settings(parsed) {
-                Ok(saved) => json!({"ok": true, "settings": saved}),
+                Ok(saved) => {
+                    let self_pid = req.get("selfPid").and_then(Value::as_u64);
+                    let mut cfg = json!({
+                        "layout": saved.advanced_switcher.layout,
+                        "showPreviews": saved.advanced_switcher.show_previews,
+                        "showDisplayBadges": saved.advanced_switcher.show_display_badges,
+                        "showDelayMs": saved.advanced_switcher.show_delay_ms,
+                        "includeHidden": saved.advanced_switcher.include_hidden,
+                        "includeFullscreen": saved.advanced_switcher.include_fullscreen,
+                        "includeMinimized": saved.include_minimized_in_switcher,
+                        "excludedApps": saved.advanced_switcher.excluded_apps,
+                        "optInAltTabLinux": saved.enabled && saved.advanced_switcher.opt_in_alt_tab_linux,
+                    });
+                    if let Some(pid) = self_pid {
+                        cfg["selfPid"] = json!(pid);
+                    }
+                    let takeover_requested =
+                        saved.enabled && saved.advanced_switcher.opt_in_alt_tab_linux;
+                    let (gnome_sync, gnome_sync_error) = match backend.configure_switcher(&cfg) {
+                        Ok(val) => {
+                            let ok = val.get("ok").and_then(Value::as_bool) == Some(true);
+                            if takeover_requested && !ok {
+                                let err = val
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| {
+                                        if val.get("unsupported").and_then(Value::as_bool)
+                                            == Some(true)
+                                        {
+                                            "GNOME Alt+Tab takeover is unsupported on this session."
+                                                .to_string()
+                                        } else {
+                                            "GNOME Alt+Tab takeover failed.".to_string()
+                                        }
+                                    });
+                                (Some(val), Some(err))
+                            } else {
+                                (Some(val), None)
+                            }
+                        }
+                        Err(err) => {
+                            if takeover_requested {
+                                (None, Some(err))
+                            } else {
+                                (Some(json!({"ok": false, "error": err})), Some(err))
+                            }
+                        }
+                    };
+                    let mut resp = json!({"ok": true, "settings": saved, "gnomeSwitcher": gnome_sync});
+                    if let Some(err) = gnome_sync_error {
+                        resp["gnomeSyncError"] = json!(err);
+                    }
+                    resp
+                }
                 Err(error) => json!({"ok": false, "error": error}),
             }
         }
@@ -432,6 +564,11 @@ pub fn handle_wm_rpc_line(
                 Err(error) => json!({"ok": false, "error": error}),
             }
         }
+        "observe_focus" => {
+            let window_id = req.get("windowId").and_then(Value::as_str).unwrap_or("");
+            session.observe_focus(window_id);
+            json!({"ok": true})
+        }
         "switcher_begin" | "switcher_step" => {
             let reverse = req.get("reverse").and_then(Value::as_bool).unwrap_or(false);
             let caps = backend.capabilities();
@@ -449,12 +586,128 @@ pub fn handle_wm_rpc_line(
             };
             json!({"ok": true, "view": view})
         }
-        "switcher_release" => {
+        "switcher_sync" => {
             if let Ok(mut snap) = backend.snapshot() {
                 if let Some(pid) = req.get("selfPid").and_then(Value::as_u64) {
                     snap.self_pid = Some(pid as u32);
                 }
                 session.set_snapshot(snap);
+            }
+            json!({"ok": true, "view": session.switcher_sync()})
+        }
+        "switcher_select" => {
+            let window_id = req.get("windowId").and_then(Value::as_str).unwrap_or("");
+            json!({"ok": true, "view": session.switcher_select(window_id)})
+        }
+        "switcher_navigate" => {
+            let dir_raw = req.get("direction").and_then(Value::as_str).unwrap_or("");
+            let Some(direction) = SwitcherNavDirection::parse(dir_raw) else {
+                return json!({"ok": false, "error": format!("Unknown navigation direction '{dir_raw}'.")});
+            };
+            let columns = req.get("columns").and_then(Value::as_u64).unwrap_or(1) as usize;
+            json!({"ok": true, "view": session.switcher_navigate(direction, columns)})
+        }
+        "switcher_filter" => {
+            let query = req.get("query").and_then(Value::as_str).unwrap_or("");
+            json!({"ok": true, "view": session.switcher_filter(query)})
+        }
+        "switcher_action" => {
+            let action_str = req.get("action").and_then(Value::as_str).unwrap_or("");
+            let Some(action) = WindowAction::parse(action_str) else {
+                return json!({"ok": false, "error": format!("Unknown switcher action '{action_str}'.")});
+            };
+            let mut snap = match backend.snapshot() {
+                Ok(snap) => snap,
+                Err(error) => {
+                    return json!({"ok": false, "error": format!("Could not refresh window snapshot: {error}")});
+                }
+            };
+            if let Some(pid) = req.get("selfPid").and_then(Value::as_u64) {
+                snap.self_pid = Some(pid as u32);
+            }
+            session.set_snapshot(snap);
+            let window_id = req.get("windowId").and_then(Value::as_str);
+            match session.switcher_action(action, window_id) {
+                Ok(plan) => match backend.apply_plan(&plan) {
+                    Ok(()) => json!({"ok": true, "plan": plan}),
+                    Err(error) => json!({"ok": false, "error": error}),
+                },
+                Err(error) => json!({"ok": false, "error": error}),
+            }
+        }
+        "gnome_configure_switcher" => {
+            let mut cfg = req.get("config").cloned().unwrap_or_else(|| json!({}));
+            if let Some(pid) = req.get("selfPid").and_then(Value::as_u64) {
+                cfg["selfPid"] = json!(pid);
+            }
+            match backend.configure_switcher(&cfg) {
+                Ok(result) => json!({"ok": true, "result": result}),
+                Err(error) => json!({"ok": false, "error": error}),
+            }
+        }
+        "gnome_begin_switcher" => {
+            let reverse = req.get("reverse").and_then(Value::as_bool).unwrap_or(false);
+            let caller_pid = req.get("callerPid").and_then(Value::as_u64);
+            let self_pid = req.get("selfPid").and_then(Value::as_u64);
+            let caps = backend.capabilities();
+            let settings = session.settings().clone();
+            let effective = settings.filled_with_defaults(caps.platform);
+            let action_key = if reverse {
+                "switcher_prev"
+            } else {
+                "switcher_next"
+            };
+            let accelerator = effective
+                .shortcuts
+                .get(action_key)
+                .and_then(|raw| shortcuts::ShortcutChord::parse(raw))
+                .map(|chord| chord.to_gsettings());
+            let mut cfg = json!({
+                "layout": settings.advanced_switcher.layout,
+                "showPreviews": settings.advanced_switcher.show_previews,
+                "showDisplayBadges": settings.advanced_switcher.show_display_badges,
+                "showDelayMs": settings.advanced_switcher.show_delay_ms,
+                "includeHidden": settings.advanced_switcher.include_hidden,
+                "includeFullscreen": settings.advanced_switcher.include_fullscreen,
+                "includeMinimized": settings.include_minimized_in_switcher,
+                "excludedApps": settings.advanced_switcher.excluded_apps,
+            });
+            if let Some(accel) = accelerator {
+                cfg["accelerator"] = json!(accel);
+            }
+            if let Some(pid) = self_pid {
+                cfg["selfPid"] = json!(pid);
+            }
+            if let Some(pid) = caller_pid {
+                cfg["selfPids"] = json!([pid]);
+            }
+            if let Err(error) = backend.configure_switcher(&cfg) {
+                return json!({"ok": false, "error": error});
+            }
+            match backend.begin_switcher(reverse) {
+                Ok(started) => json!({"ok": started, "started": started}),
+                Err(error) => json!({"ok": false, "error": error}),
+            }
+        }
+        "gnome_cancel_switcher" => match backend.cancel_switcher() {
+            Ok(cancelled) => json!({"ok": true, "cancelled": cancelled}),
+            Err(error) => json!({"ok": false, "error": error}),
+        },
+        "switcher_release" => {
+            match backend.snapshot() {
+                Ok(mut snap) => {
+                    if let Some(pid) = req.get("selfPid").and_then(Value::as_u64) {
+                        snap.self_pid = Some(pid as u32);
+                    }
+                    session.set_snapshot(snap);
+                }
+                Err(error) => {
+                    let _ = session.switcher_cancel();
+                    let decision = SwitcherDecision::Unavailable {
+                        reason: error.clone(),
+                    };
+                    return json!({"ok": false, "decision": decision, "error": error});
+                }
             }
             let decision = session.switcher_release();
             if let SwitcherDecision::Activate { ref window_id } = decision {
@@ -538,6 +791,13 @@ mod tests {
                     closable: true,
                     minimizable: true,
                     is_self: false,
+                    app_id: None,
+                    workspace_ids: Vec::new(),
+                    on_all_workspaces: false,
+                    hidden: false,
+                    fullscreen: false,
+                    window_kind: None,
+                    display_name: None,
                 },
                 WindowInfo {
                     id: "w2".to_string(),
@@ -554,6 +814,13 @@ mod tests {
                     closable: true,
                     minimizable: true,
                     is_self: false,
+                    app_id: None,
+                    workspace_ids: Vec::new(),
+                    on_all_workspaces: false,
+                    hidden: false,
+                    fullscreen: false,
+                    window_kind: None,
+                    display_name: None,
                 },
                 WindowInfo {
                     id: "self".to_string(),
@@ -570,6 +837,13 @@ mod tests {
                     closable: true,
                     minimizable: true,
                     is_self: false,
+                    app_id: None,
+                    workspace_ids: Vec::new(),
+                    on_all_workspaces: false,
+                    hidden: false,
+                    fullscreen: false,
+                    window_kind: None,
+                    display_name: None,
                 },
             ],
             monitors: vec![MonitorInfo {
@@ -584,6 +858,8 @@ mod tests {
             self_pid: Some(99),
             self_window_ids: vec![],
             physical_coordinates: false,
+            active_workspace_ids: Vec::new(),
+            active_monitor_id: None,
         }
     }
 
@@ -643,5 +919,122 @@ mod tests {
             r#"{"op":"action","action":"snap_left"}"#,
         );
         assert_eq!(bad["ok"], false);
+    }
+
+    #[test]
+    fn set_snapshot_removing_selected_window_prevents_wrong_activation() {
+        let mut session = WindowManagerSession::new(None);
+        let mut snap = sample_snapshot();
+        snap.windows.push(model::WindowInfo {
+            id: "w3".to_string(),
+            pid: Some(30),
+            app_name: "Terminal".to_string(),
+            title: "Shell".to_string(),
+            frame: model::Rect::new(20, 20, 800, 600),
+            monitor_id: "m1".to_string(),
+            minimized: false,
+            maximized: false,
+            active: false,
+            normal: true,
+            resizable: true,
+            closable: true,
+            minimizable: true,
+            is_self: false,
+            app_id: None,
+            workspace_ids: Vec::new(),
+            on_all_workspaces: false,
+            hidden: false,
+            fullscreen: false,
+            window_kind: None,
+            display_name: None,
+        });
+        session.set_snapshot(snap.clone());
+        let begin = session.switcher_begin(false);
+        assert_eq!(begin.selected_id.as_deref(), Some("w2"));
+
+        // Close selected window w2 right before modifier release.
+        let mut snap_after_close = snap;
+        snap_after_close.windows.retain(|w| w.id != "w2");
+        session.set_snapshot(snap_after_close);
+
+        // Must NOT silently shift selection to w3 and activate it!
+        match session.switcher_release() {
+            SwitcherDecision::Unavailable { .. } => {}
+            other => panic!("Expected Unavailable after selected window closed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn switcher_action_rejects_inactive_or_empty_filter() {
+        let mut session = WindowManagerSession::new(None);
+        session.set_snapshot(sample_snapshot());
+
+        // Inactive switcher must reject close without targeting the focused OS window.
+        assert!(session.switcher_action(WindowAction::Close, None).is_err());
+
+        // Active switcher with a filter matching nothing must reject close.
+        let _ = session.switcher_begin(false);
+        let filtered = session.switcher_filter("no-such-window-xyz");
+        assert!(filtered.items.is_empty());
+        assert!(session.switcher_action(WindowAction::Close, None).is_err());
+
+        // Explicit window_id outside filtered items must be rejected.
+        let filtered_one = session.switcher_filter("Docs");
+        let hidden_id = sample_snapshot()
+            .windows
+            .into_iter()
+            .map(|w| w.id)
+            .find(|id| !filtered_one.items.iter().any(|item| &item.id == id))
+            .expect("snapshot has a window outside filter");
+        assert!(session
+            .switcher_action(WindowAction::Close, Some(&hidden_id))
+            .is_err());
+    }
+
+    #[test]
+    fn switcher_action_rpc_fails_closed_when_snapshot_fails() {
+        let mut session = WindowManagerSession::new(None);
+        session.set_snapshot(sample_snapshot());
+        let _ = session.switcher_begin(false);
+        let failing_backend = LinuxBackend::Unsupported("Hyprland".to_string());
+        let resp = handle_wm_rpc_line(
+            &mut session,
+            &failing_backend,
+            r#"{"op":"switcher_action","action":"close"}"#,
+        );
+        assert_eq!(resp["ok"], false);
+        assert!(resp["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Could not refresh window snapshot"));
+    }
+
+    #[test]
+    fn switcher_release_rpc_fails_closed_when_snapshot_fails() {
+        let mut session = WindowManagerSession::new(None);
+        session.set_snapshot(sample_snapshot());
+        let begin = session.switcher_begin(false);
+        assert!(begin.active);
+        let failing_backend = LinuxBackend::Unsupported("Hyprland".to_string());
+        let resp = handle_wm_rpc_line(&mut session, &failing_backend, r#"{"op":"switcher_release"}"#);
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["decision"]["status"], "unavailable");
+    }
+
+    #[test]
+    fn settings_set_reports_error_for_unsupported_gnome_takeover() {
+        let mut session = WindowManagerSession::new(None);
+        let backend = LinuxBackend::Unsupported("Hyprland".to_string());
+        let resp = handle_wm_rpc_line(
+            &mut session,
+            &backend,
+            r#"{"op":"settings_set","settings":{"enabled":true,"shortcuts":{},"includeMinimizedInSwitcher":true,"advancedSwitcher":{"optInAltTabLinux":true}}}"#,
+        );
+        assert_eq!(resp["ok"], true);
+        assert!(resp["gnomeSyncError"]
+            .as_str()
+            .unwrap_or("")
+            .to_lowercase()
+            .contains("unsupported"));
     }
 }

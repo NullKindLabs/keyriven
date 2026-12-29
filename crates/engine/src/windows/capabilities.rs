@@ -17,6 +17,10 @@ pub const ALL_OPERATIONS: &[&str] = &[
     "next_monitor",
     "mru_switcher",
     "global_shortcuts",
+    "thumbnails",
+    "icons",
+    "workspaces",
+    "overlay_hud",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +74,51 @@ fn op(op: &str, status: OperationStatus, reason: &str, guidance: &str) -> Operat
 }
 
 pub fn macos(accessibility_granted: bool) -> CapabilityReport {
+    macos_with_screen_recording(accessibility_granted, false)
+}
+
+pub fn macos_with_screen_recording(
+    accessibility_granted: bool,
+    screen_recording_granted: bool,
+) -> CapabilityReport {
+    macos_with_options(accessibility_granted, screen_recording_granted, true)
+}
+
+pub fn macos_with_options(
+    accessibility_granted: bool,
+    screen_recording_granted: bool,
+    screen_capture_api_available: bool,
+) -> CapabilityReport {
+    let screen_guidance = "Open System Settings → Privacy & Security → Screen Recording, enable Keyriven, and restart to show live per-window preview thumbnails. Without it, the switcher falls back to crisp app icons.";
+    let thumbnail_cap = if !screen_capture_api_available {
+        op(
+            "thumbnails",
+            OperationStatus::Unsupported,
+            "Requires macOS 14+ (ScreenCaptureKit per-window thumbnails are unavailable on macOS 12–13).",
+            "Upgrade to macOS 14 or newer for live per-window preview thumbnails; icons-only fallback is active.",
+        )
+    } else if screen_recording_granted {
+        op(
+            "thumbnails",
+            OperationStatus::Supported,
+            "Per-window thumbnails use ScreenCaptureKit (macOS 14+) with memory-only caching.",
+            "",
+        )
+    } else if accessibility_granted {
+        op(
+            "thumbnails",
+            OperationStatus::PermissionRequired,
+            "Screen Recording permission is optional; icons-only fallback is active.",
+            screen_guidance,
+        )
+    } else {
+        op(
+            "thumbnails",
+            OperationStatus::PermissionRequired,
+            "Screen Recording permission is required for per-window thumbnails.",
+            screen_guidance,
+        )
+    };
     if accessibility_granted {
         CapabilityReport {
             platform: PlatformKind::MacOs,
@@ -78,22 +127,45 @@ pub fn macos(accessibility_granted: bool) -> CapabilityReport {
             backend: "macos-accessibility".to_string(),
             summary: "Window management is available via macOS Accessibility.".to_string(),
             setup_guidance:
-                "Shortcuts are opt-in. Cmd+Tab and Cmd+Space are never claimed automatically."
+                "Shortcuts are opt-in (default Option+Tab). Cmd+Tab and Cmd+Space are never claimed."
                     .to_string(),
             operations: ALL_OPERATIONS
                 .iter()
-                .map(|name| {
-                    op(
+                .map(|name| match *name {
+                    "thumbnails" => thumbnail_cap.clone(),
+                    "icons" => op(
+                        name,
+                        OperationStatus::Supported,
+                        "Application icons are resolved via NSRunningApplication / NSWorkspace.",
+                        "",
+                    ),
+                    "workspaces" => op(
+                        name,
+                        OperationStatus::Unsupported,
+                        "Public macOS APIs do not reliably enumerate all Spaces across displays.",
+                        "All windows exposed by Accessibility are shown across connected screens.",
+                    ),
+                    "overlay_hud" => op(
+                        name,
+                        OperationStatus::Supported,
+                        "Floating nonactivating AppKit NSPanel switcher HUD.",
+                        "",
+                    ),
+                    _ => op(
                         name,
                         OperationStatus::Supported,
                         "Supported via Accessibility and Carbon hotkeys.",
                         "",
-                    )
+                    ),
                 })
                 .collect(),
         }
     } else {
-        let guidance = "Open System Settings → Privacy & Security → Accessibility, enable Keyriven, then retry. Screen Recording is not required (no live previews).";
+        let guidance = if !screen_capture_api_available || screen_recording_granted {
+            "Open System Settings → Privacy & Security → Accessibility, enable Keyriven, then retry.".to_string()
+        } else {
+            "Open System Settings → Privacy & Security → Accessibility, enable Keyriven, then retry. Screen Recording is optional for live per-window preview thumbnails.".to_string()
+        };
         CapabilityReport {
             platform: PlatformKind::MacOs,
             session_type: "native".to_string(),
@@ -101,25 +173,35 @@ pub fn macos(accessibility_granted: bool) -> CapabilityReport {
             backend: "macos-accessibility".to_string(),
             summary: "Accessibility permission is required to inspect or move other apps' windows."
                 .to_string(),
-            setup_guidance: guidance.to_string(),
+            setup_guidance: guidance.clone(),
             operations: ALL_OPERATIONS
                 .iter()
-                .map(|name| {
-                    if *name == "global_shortcuts" {
-                        op(
-                            name,
-                            OperationStatus::Supported,
-                            "Carbon RegisterEventHotKey works without Accessibility.",
-                            "",
-                        )
-                    } else {
-                        op(
-                            name,
-                            OperationStatus::PermissionRequired,
-                            "macOS Accessibility permission is not granted.",
-                            guidance,
-                        )
-                    }
+                .map(|name| match *name {
+                    "global_shortcuts" => op(
+                        name,
+                        OperationStatus::Supported,
+                        "Carbon RegisterEventHotKey works without Accessibility.",
+                        "",
+                    ),
+                    "icons" | "overlay_hud" => op(
+                        name,
+                        OperationStatus::Supported,
+                        "Available natively via AppKit.",
+                        "",
+                    ),
+                    "workspaces" => op(
+                        name,
+                        OperationStatus::Unsupported,
+                        "Public macOS APIs do not reliably enumerate all Spaces across displays.",
+                        "",
+                    ),
+                    "thumbnails" => thumbnail_cap.clone(),
+                    _ => op(
+                        name,
+                        OperationStatus::PermissionRequired,
+                        "macOS Accessibility permission is not granted.",
+                        &guidance,
+                    ),
                 })
                 .collect(),
         }
@@ -138,6 +220,7 @@ pub fn windows() -> CapabilityReport {
             .to_string(),
         operations: ALL_OPERATIONS
             .iter()
+            .filter(|name| !matches!(**name, "thumbnails" | "icons" | "workspaces" | "overlay_hud"))
             .map(|name| {
                 op(
                     name,
@@ -206,13 +289,19 @@ pub fn linux_x11(display_available: bool, ewmh_supported: bool) -> CapabilityRep
                 .to_string(),
         operations: ALL_OPERATIONS
             .iter()
-            .map(|name| {
-                op(
+            .map(|name| match *name {
+                "thumbnails" | "icons" | "overlay_hud" => op(
+                    name,
+                    OperationStatus::Unsupported,
+                    "Native live-preview overlay switcher features are not yet wired for the X11 GTK switcher.",
+                    "Standard X11 EWMH window management, MRU switching, and workspace metadata are supported.",
+                ),
+                _ => op(
                     name,
                     OperationStatus::Supported,
                     "Supported via X11 EWMH/RandR.",
                     "",
-                )
+                ),
             })
             .collect(),
     }
@@ -223,34 +312,112 @@ pub fn linux_wayland_gnome(
     extension_available: bool,
     extension_version: Option<&str>,
 ) -> CapabilityReport {
+    linux_wayland_gnome_with_features(desktop, extension_available, extension_version, false, false, false, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn linux_wayland_gnome_with_features(
+    desktop: &str,
+    extension_available: bool,
+    extension_version: Option<&str>,
+    thumbnails: bool,
+    icons: bool,
+    workspaces: bool,
+    overlay_hud: bool,
+) -> CapabilityReport {
     let ext_guidance = "Install and enable the optional Keyriven Window Bridge GNOME Shell extension (see docs/window-management.md), then log out and back in. Keyriven never uses unsafe Shell.Eval mode.";
     if extension_available {
         let ver = extension_version.unwrap_or("unknown");
+        let v2_guidance = "Upgrade the Keyriven Window Bridge GNOME Shell extension to v2 to enable this feature.";
         let mut operations: Vec<OperationCapability> = ALL_OPERATIONS
             .iter()
-            .map(|name| {
-                if *name == "mru_switcher" {
-                    op(
-                        name,
-                        OperationStatus::Supported,
-                        "Window list/focus uses the opt-in GNOME Shell extension. On Wayland, releasing a modifier while another app holds focus may not reach GTK — press Enter to activate if needed.",
-                        "Use the launcher switcher or GNOME custom keybindings.",
-                    )
-                } else if *name == "global_shortcuts" {
-                    op(
-                        name,
-                        OperationStatus::Supported,
-                        "Global shortcuts use conflict-checked GNOME custom keybindings invoking keyriven --wm-action.",
-                        "Taken GNOME chords (such as Ctrl+Alt+Tab or workspace arrows) are left untouched.",
-                    )
-                } else {
-                    op(
-                        name,
-                        OperationStatus::Supported,
-                        "Supported via the opt-in Keyriven Window Bridge GNOME Shell extension.",
-                        "",
-                    )
+            .map(|name| match *name {
+                "mru_switcher" => op(
+                    name,
+                    OperationStatus::Supported,
+                    "Window list/focus uses the opt-in GNOME Shell extension. On Wayland, releasing a modifier while another app holds focus may not reach GTK — press Enter to activate if needed.",
+                    "Use the launcher switcher or GNOME custom keybindings.",
+                ),
+                "global_shortcuts" => op(
+                    name,
+                    OperationStatus::Supported,
+                    "Global shortcuts use conflict-checked GNOME custom keybindings invoking keyriven --wm-action.",
+                    "Taken GNOME chords (such as Ctrl+Alt+Tab or workspace arrows) are left untouched.",
+                ),
+                "thumbnails" => {
+                    if thumbnails {
+                        op(
+                            name,
+                            OperationStatus::Supported,
+                            "Live Clutter.Clone window previews via GNOME Shell extension v2.",
+                            "",
+                        )
+                    } else {
+                        op(
+                            name,
+                            OperationStatus::ExtensionRequired,
+                            "Live window previews require the GNOME Shell extension v2.",
+                            v2_guidance,
+                        )
+                    }
                 }
+                "icons" => {
+                    if icons {
+                        op(
+                            name,
+                            OperationStatus::Supported,
+                            "Native application icons via Shell.WindowTracker in extension v2.",
+                            "",
+                        )
+                    } else {
+                        op(
+                            name,
+                            OperationStatus::ExtensionRequired,
+                            "Native icons require the GNOME Shell extension v2.",
+                            v2_guidance,
+                        )
+                    }
+                }
+                "overlay_hud" => {
+                    if overlay_hud {
+                        op(
+                            name,
+                            OperationStatus::Supported,
+                            "Native GNOME Shell St/Clutter overlay switcher HUD via extension v2.",
+                            "",
+                        )
+                    } else {
+                        op(
+                            name,
+                            OperationStatus::ExtensionRequired,
+                            "Native overlay HUD requires the GNOME Shell extension v2.",
+                            v2_guidance,
+                        )
+                    }
+                }
+                "workspaces" => {
+                    if workspaces {
+                        op(
+                            name,
+                            OperationStatus::Supported,
+                            "Workspace metadata and switching via GNOME Shell extension v2.",
+                            "",
+                        )
+                    } else {
+                        op(
+                            name,
+                            OperationStatus::ExtensionRequired,
+                            "Workspace metadata requires the GNOME Shell extension v2.",
+                            v2_guidance,
+                        )
+                    }
+                }
+                _ => op(
+                    name,
+                    OperationStatus::Supported,
+                    "Supported via the opt-in Keyriven Window Bridge GNOME Shell extension.",
+                    "",
+                ),
             })
             .collect();
         operations.shrink_to_fit();
@@ -381,13 +548,50 @@ mod tests {
         );
 
         let mac_ok = macos(true);
-        assert!(mac_ok
-            .operations
-            .iter()
-            .all(|o| o.status == OperationStatus::Supported));
+        assert!(mac_ok.is_supported("move_resize"));
+        assert!(mac_ok.is_supported("icons"));
+        assert!(mac_ok.is_supported("overlay_hud"));
+        assert_eq!(
+            mac_ok.operation("thumbnails").unwrap().status,
+            OperationStatus::PermissionRequired
+        );
+        let mac_full = macos_with_screen_recording(true, true);
+        assert!(mac_full.is_supported("thumbnails"));
+        assert_eq!(
+            mac_full.operation("workspaces").unwrap().status,
+            OperationStatus::Unsupported
+        );
+
+        let mac_old = macos_with_options(true, false, false);
+        assert_eq!(
+            mac_old.operation("thumbnails").unwrap().status,
+            OperationStatus::Unsupported
+        );
+        assert!(mac_old
+            .operation("thumbnails")
+            .unwrap()
+            .reason
+            .contains("macOS 14+"));
+
+        let mac_ax_denied_sr_granted = macos_with_options(false, true, true);
+        assert_eq!(
+            mac_ax_denied_sr_granted
+                .operation("thumbnails")
+                .unwrap()
+                .status,
+            OperationStatus::Supported
+        );
+        assert!(!mac_ax_denied_sr_granted
+            .setup_guidance
+            .contains("Screen Recording is optional"));
 
         let win = windows();
         assert!(win.is_supported("next_monitor"));
+        assert!(win
+            .operations
+            .iter()
+            .all(|o| o.status == OperationStatus::Supported));
+        assert!(win.operation("thumbnails").is_none());
 
         let gnome_off = linux_wayland_gnome("ubuntu:GNOME", false, None);
         assert_eq!(
@@ -396,9 +600,50 @@ mod tests {
         );
         assert!(!gnome_off.is_supported("focus"));
 
-        let gnome_on = linux_wayland_gnome("ubuntu:GNOME", true, Some("0.1.0"));
-        assert!(gnome_on.is_supported("focus"));
-        assert!(gnome_on.is_supported("move_resize"));
+        let gnome_v1 = linux_wayland_gnome("ubuntu:GNOME", true, Some("0.1.0"));
+        assert!(gnome_v1.is_supported("focus"));
+        assert!(gnome_v1.is_supported("move_resize"));
+        assert_eq!(
+            gnome_v1.operation("thumbnails").unwrap().status,
+            OperationStatus::ExtensionRequired
+        );
+        assert_eq!(
+            gnome_v1.operation("icons").unwrap().status,
+            OperationStatus::ExtensionRequired
+        );
+        assert_eq!(
+            gnome_v1.operation("overlay_hud").unwrap().status,
+            OperationStatus::ExtensionRequired
+        );
+
+        let gnome_v2 = linux_wayland_gnome_with_features(
+            "ubuntu:GNOME",
+            true,
+            Some("0.2.0"),
+            true,
+            true,
+            true,
+            true,
+        );
+        assert!(gnome_v2.is_supported("thumbnails"));
+        assert!(gnome_v2.is_supported("icons"));
+        assert!(gnome_v2.is_supported("overlay_hud"));
+        assert!(gnome_v2.is_supported("workspaces"));
+
+        let x11_ok = linux_x11(true, true);
+        assert!(x11_ok.is_supported("workspaces"));
+        assert_eq!(
+            x11_ok.operation("thumbnails").unwrap().status,
+            OperationStatus::Unsupported
+        );
+        assert_eq!(
+            x11_ok.operation("icons").unwrap().status,
+            OperationStatus::Unsupported
+        );
+        assert_eq!(
+            x11_ok.operation("overlay_hud").unwrap().status,
+            OperationStatus::Unsupported
+        );
 
         let generic = linux_wayland_generic("Hyprland");
         assert!(!generic.is_supported("enumerate"));
