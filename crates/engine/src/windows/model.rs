@@ -149,6 +149,20 @@ pub struct WindowInfo {
     pub minimizable: bool,
     #[serde(default)]
     pub is_self: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_ids: Vec<String>,
+    #[serde(default)]
+    pub on_all_workspaces: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub fullscreen: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
 }
 
 impl WindowInfo {
@@ -200,6 +214,10 @@ pub struct WindowSnapshot {
     /// across monitors converts via logical sizes using each monitor's scale).
     #[serde(default)]
     pub physical_coordinates: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_workspace_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_monitor_id: Option<String>,
 }
 
 impl WindowSnapshot {

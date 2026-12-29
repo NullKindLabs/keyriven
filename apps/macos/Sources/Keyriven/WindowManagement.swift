@@ -6,10 +6,10 @@ import KeyrivenBridge
 // MARK: - macOS Accessibility window adapter
 
 /// Native macOS window adapter using Accessibility (`AXUIElement`) and
-/// `CGWindowListCopyWindowInfo`. Never uses private APIs, Screen Recording, or
-/// event taps. Window titles stay in transient memory only.
+/// single-pass `CGWindowListCopyWindowInfo` with 1-to-1 candidate matching.
+/// Window titles stay in transient memory only.
 final class MacWindowAdapter {
-    private var axElements: [String: AXUIElement] = [:]
+    let registry = MacWindowRegistry()
 
     var isAccessibilityGranted: Bool {
         AXIsProcessTrusted()
@@ -65,7 +65,7 @@ final class MacWindowAdapter {
         let selfPid = UInt32(ProcessInfo.processInfo.processIdentifier)
         let currentMonitors = monitors()
         guard isAccessibilityGranted else {
-            axElements.removeAll()
+            registry.clear()
             return CoreWindowSnapshot(
                 windows: [],
                 monitors: currentMonitors,
@@ -76,25 +76,24 @@ final class MacWindowAdapter {
             )
         }
 
+        // Single CGWindowList pass for the entire snapshot (no N full queries per AX window).
+        let (cgByPid, onScreenPidOrder) = registry.fetchCGCandidates()
+        let monitorsById = Dictionary(uniqueKeysWithValues: currentMonitors.map { ($0.id, $0) })
+
         var nextElements: [String: AXUIElement] = [:]
+        var nextCGIDs: [String: CGWindowID] = [:]
+        var nextRetained: [(element: AXUIElement, windowId: CGWindowID)] = []
         var result: [CoreWindowInfo] = []
         var activeId: String?
 
-        // Gather z-order / frontmost PIDs from CGWindowList for stable MRU hints.
         let frontApp = NSWorkspace.shared.frontmostApplication
         let frontPid = frontApp.map { pid_t($0.processIdentifier) }
         var seenPids = Set<pid_t>()
         var orderedApps: [NSRunningApplication] = []
-        if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
-            for info in list {
-                guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
-                      let pidNum = info[kCGWindowOwnerPID as String] as? NSNumber
-                else { continue }
-                let pid = pid_t(pidNum.int32Value)
-                if pid == pid_t(selfPid) || !seenPids.insert(pid).inserted { continue }
-                if let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular {
-                    orderedApps.append(app)
-                }
+        for pid in onScreenPidOrder {
+            if pid == pid_t(selfPid) || !seenPids.insert(pid).inserted { continue }
+            if let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular {
+                orderedApps.append(app)
             }
         }
         for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
@@ -122,6 +121,24 @@ final class MacWindowAdapter {
             }
 
             let appName = app.localizedName ?? app.bundleIdentifier ?? "Application"
+            let appBundleId = app.bundleIdentifier
+            let appHidden = app.isHidden
+
+            struct CollectedAX {
+                let index: Int
+                let element: AXUIElement
+                let title: String
+                let frame: CoreRect
+                let minimized: Bool
+                let fullscreen: Bool
+                let isActive: Bool
+                let resizable: Bool
+                let closable: Bool
+                let minimizable: Bool
+                let retainedCG: CGWindowID?
+            }
+
+            var collected: [CollectedAX] = []
             for (index, axWin) in axWins.enumerated() {
                 let role = Self.copyString(axWin, attribute: kAXRoleAttribute as CFString) ?? ""
                 let subrole = Self.copyString(axWin, attribute: kAXSubroleAttribute as CFString) ?? ""
@@ -132,20 +149,8 @@ final class MacWindowAdapter {
                 let title = Self.copyString(axWin, attribute: kAXTitleAttribute as CFString) ?? ""
                 let frame = Self.copyFrame(axWin) ?? CoreRect(x: 0, y: 0, width: 0, height: 0)
                 let minimized = Self.copyBool(axWin, attribute: kAXMinimizedAttribute as CFString) ?? false
+                let fullscreen = Self.copyBool(axWin, attribute: "AXFullScreen" as CFString) ?? false
                 let isActive = focusedEl.map { CFEqual($0, axWin) } ?? false
-                var id = "\(pid):\(index)"
-                if let winNum = Self.cgWindowNumber(for: axWin) {
-                    id = "cg:\(winNum)"
-                }
-                nextElements[id] = axWin
-                if isActive { activeId = id }
-
-                let monitorId = currentMonitors.first(where: { m in
-                    let cx = frame.x + frame.width / 2
-                    let cy = frame.y + frame.height / 2
-                    return cx >= m.frame.x && cx < m.frame.x + m.frame.width
-                        && cy >= m.frame.y && cy < m.frame.y + m.frame.height
-                })?.id ?? currentMonitors.first?.id ?? ""
 
                 var isSizeSettable: DarwinBoolean = false
                 AXUIElementIsAttributeSettable(axWin, kAXSizeAttribute as CFString, &isSizeSettable)
@@ -154,26 +159,83 @@ final class MacWindowAdapter {
                 var minButton: CFTypeRef?
                 let hasMin = AXUIElementCopyAttributeValue(axWin, kAXMinimizeButtonAttribute as CFString, &minButton) == .success
 
+                collected.append(CollectedAX(
+                    index: index,
+                    element: axWin,
+                    title: title,
+                    frame: frame,
+                    minimized: minimized,
+                    fullscreen: fullscreen,
+                    isActive: isActive,
+                    resizable: isSizeSettable.boolValue,
+                    closable: hasClose,
+                    minimizable: hasMin,
+                    retainedCG: registry.retainedWindowId(for: axWin)
+                ))
+            }
+
+            let descriptors = collected.map {
+                AXWindowDescriptor(
+                    localIndex: $0.index,
+                    pid: pid,
+                    frame: $0.frame,
+                    title: $0.title,
+                    retainedWindowId: $0.retainedCG
+                )
+            }
+            let matchResults = WindowCandidateMatcher.match(
+                axWindows: descriptors,
+                cgCandidates: cgByPid[pid] ?? []
+            )
+            let matchByIndex = Dictionary(uniqueKeysWithValues: matchResults.map { ($0.localIndex, $0) })
+
+            for item in collected {
+                let match = matchByIndex[item.index]
+                let matchedCG = match?.matchedWindowId
+                let id: String
+                if let winNum = matchedCG {
+                    id = "cg:\(winNum)"
+                    nextCGIDs[id] = winNum
+                    nextRetained.append((element: item.element, windowId: winNum))
+                } else {
+                    id = registry.fallbackWindowId(for: item.element)
+                }
+                nextElements[id] = item.element
+                if item.isActive { activeId = id }
+
+                let monitorId = currentMonitors.first(where: { m in
+                    let cx = item.frame.x + item.frame.width / 2
+                    let cy = item.frame.y + item.frame.height / 2
+                    return cx >= m.frame.x && cx < m.frame.x + m.frame.width
+                        && cy >= m.frame.y && cy < m.frame.y + m.frame.height
+                })?.id ?? currentMonitors.first?.id ?? ""
+                let displayName = monitorsById[monitorId]?.name
+
                 result.append(CoreWindowInfo(
                     id: id,
                     pid: UInt32(pid),
                     appName: appName,
-                    title: title,
-                    frame: frame,
+                    title: item.title,
+                    frame: item.frame,
                     monitorId: monitorId,
-                    minimized: minimized,
+                    minimized: item.minimized,
                     maximized: false,
-                    active: isActive,
+                    active: item.isActive,
                     normal: true,
-                    resizable: isSizeSettable.boolValue,
-                    closable: hasClose,
-                    minimizable: hasMin,
-                    isSelf: false
+                    resizable: item.resizable,
+                    closable: item.closable,
+                    minimizable: item.minimizable,
+                    isSelf: false,
+                    appId: appBundleId,
+                    hidden: appHidden,
+                    fullscreen: item.fullscreen,
+                    windowKind: "standard",
+                    displayName: displayName
                 ))
             }
         }
 
-        axElements = nextElements
+        registry.update(axElements: nextElements, cgWindowIDs: nextCGIDs, retained: nextRetained)
         return CoreWindowSnapshot(
             windows: result,
             monitors: currentMonitors,
@@ -188,7 +250,7 @@ final class MacWindowAdapter {
         guard isAccessibilityGranted else {
             return "macOS Accessibility permission is required. Open System Settings → Privacy & Security → Accessibility."
         }
-        guard let element = axElements[plan.windowId] else {
+        guard let element = registry.element(forWindowId: plan.windowId) else {
             return "That window is no longer available."
         }
 
@@ -201,6 +263,9 @@ final class MacWindowAdapter {
         switch plan.kind {
         case "focus":
             let app = NSRunningApplication(processIdentifier: pid)
+            if app?.isHidden == true {
+                app?.unhide()
+            }
             _ = Self.setBool(element, attribute: kAXMinimizedAttribute as CFString, value: false)
             _ = AXUIElementPerformAction(element, kAXRaiseAction as CFString)
             _ = app?.activate(options: [.activateIgnoringOtherApps])
@@ -297,148 +362,6 @@ final class MacWindowAdapter {
         )
     }
 
-    private static func cgWindowNumber(for element: AXUIElement) -> CGWindowID? {
-        // Public API does not expose AXUIElementGetWindow; match by pid+frame when possible.
-        var pid: pid_t = 0
-        AXUIElementGetPid(element, &pid)
-        guard let frame = copyFrame(element),
-              let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
-        else { return nil }
-        for info in list {
-            guard let owner = info[kCGWindowOwnerPID as String] as? NSNumber,
-                  owner.int32Value == pid,
-                  let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
-                  let bounds = info[kCGWindowBounds as String] as? [String: Any],
-                  let x = bounds["X"] as? NSNumber,
-                  let y = bounds["Y"] as? NSNumber,
-                  let w = bounds["Width"] as? NSNumber,
-                  let h = bounds["Height"] as? NSNumber,
-                  let num = info[kCGWindowNumber as String] as? NSNumber
-            else { continue }
-            if abs(Int32(x.doubleValue.rounded()) - frame.x) <= 2
-                && abs(Int32(y.doubleValue.rounded()) - frame.y) <= 2
-                && abs(Int32(w.doubleValue.rounded()) - frame.width) <= 2
-                && abs(Int32(h.doubleValue.rounded()) - frame.height) <= 2
-            {
-                return num.uint32Value
-            }
-        }
-        return nil
-    }
-}
-
-// MARK: - Floating MRU window switcher HUD
-
-private final class WindowSwitcherHUD {
-    private let panel: NSPanel
-    private let stack = NSStackView()
-    private let hintLabel = NSTextField(labelWithString: "Release modifier to activate · Shift reverses · Esc cancels")
-
-    init() {
-        let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 120),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
-
-        let bg = PaletteBackgroundView(frame: NSRect(x: 0, y: 0, width: 520, height: 120))
-        panel.contentView = bg
-
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.orientation = .vertical
-        stack.spacing = 4
-        bg.addSubview(stack)
-
-        hintLabel.translatesAutoresizingMaskIntoConstraints = false
-        hintLabel.font = PaletteTheme.font(11, weight: .medium)
-        hintLabel.textColor = PaletteTheme.secondaryText
-        hintLabel.alignment = .center
-        bg.addSubview(hintLabel)
-
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: bg.topAnchor, constant: 14),
-            stack.leadingAnchor.constraint(equalTo: bg.leadingAnchor, constant: 14),
-            stack.trailingAnchor.constraint(equalTo: bg.trailingAnchor, constant: -14),
-
-            hintLabel.topAnchor.constraint(equalTo: stack.bottomAnchor, constant: 10),
-            hintLabel.leadingAnchor.constraint(equalTo: bg.leadingAnchor, constant: 14),
-            hintLabel.trailingAnchor.constraint(equalTo: bg.trailingAnchor, constant: -14),
-            hintLabel.bottomAnchor.constraint(equalTo: bg.bottomAnchor, constant: -12),
-        ])
-        self.panel = panel
-    }
-
-    func show(view: CoreSwitcherView) {
-        for sub in stack.arrangedSubviews {
-            stack.removeArrangedSubview(sub)
-            sub.removeFromSuperview()
-        }
-        let maxVisible = min(view.items.count, 8)
-        let start = max(0, min(view.selectedIndex - maxVisible / 2, max(0, view.items.count - maxVisible)))
-        let end = min(view.items.count, start + maxVisible)
-        for index in start..<end {
-            let item = view.items[index]
-            let selected = index == view.selectedIndex
-            let row = NSView()
-            row.translatesAutoresizingMaskIntoConstraints = false
-            row.wantsLayer = true
-            row.layer?.cornerRadius = 8
-            if selected {
-                row.layer?.backgroundColor = PaletteTheme.selectionBackground.cgColor
-            }
-            let titleText = item.title.isEmpty ? (item.appName.isEmpty ? "Untitled window" : item.appName) : item.title
-            let title = NSTextField(labelWithString: titleText)
-            title.translatesAutoresizingMaskIntoConstraints = false
-            title.font = PaletteTheme.font(13.5, weight: selected ? .semibold : .medium)
-            title.textColor = PaletteTheme.primaryText
-            title.lineBreakMode = .byTruncatingTail
-            row.addSubview(title)
-
-            let subText = item.minimized ? "\(item.appName) · minimized" : item.appName
-            let subtitle = NSTextField(labelWithString: subText)
-            subtitle.translatesAutoresizingMaskIntoConstraints = false
-            subtitle.font = PaletteTheme.font(11.5)
-            subtitle.textColor = PaletteTheme.secondaryText
-            subtitle.lineBreakMode = .byTruncatingTail
-            row.addSubview(subtitle)
-
-            NSLayoutConstraint.activate([
-                row.heightAnchor.constraint(equalToConstant: 44),
-                title.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 12),
-                title.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -12),
-                title.topAnchor.constraint(equalTo: row.topAnchor, constant: 6),
-                subtitle.leadingAnchor.constraint(equalTo: title.leadingAnchor),
-                subtitle.trailingAnchor.constraint(equalTo: title.trailingAnchor),
-                subtitle.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 1),
-            ])
-            stack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        }
-        let targetHeight = CGFloat(max(1, end - start) * 48 + 52)
-        let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main ?? NSScreen.screens.first
-        if let screen = screen {
-            let visible = screen.visibleFrame
-            let frame = NSRect(
-                x: visible.midX - 260,
-                y: visible.midY - targetHeight / 2,
-                width: 520,
-                height: targetHeight
-            )
-            panel.setFrame(frame, display: true)
-        }
-        panel.orderFrontRegardless()
-    }
-
-    func hide() {
-        panel.orderOut(nil)
-    }
 }
 
 // MARK: - Switcher hold-modifier & lifecycle helpers (pure, unit-testable)
@@ -541,12 +464,17 @@ final class WindowManagementCoordinator {
 
     private let core: KeyrivenCore
     let adapter = MacWindowAdapter()
+    let previewProvider = MacWindowPreviewProvider()
     private let hud = WindowSwitcherHUD()
+    private var activePreviewGeneration: UInt64 = 0
+    private var cachedAdvancedSettings = CoreAdvancedSwitcherSettings()
+    private var cachedMonitorCount: Int = 1
     private var handlerRef: EventHandlerRef?
     private var registeredRefs: [UInt32: EventHotKeyRef] = [:]
     private var idToAction: [UInt32: String] = [:]
     private var idToBinding: [UInt32: HotkeyBinding] = [:]
-    private var escapeHotKeyRefs: [UInt32: EventHotKeyRef] = [:]
+    private var escapeHotKeyRefs: [UInt32: (ref: EventHotKeyRef, generation: UInt64)] = [:]
+    private var arrowHotKeyRefs: [UInt32: (ref: EventHotKeyRef, generation: UInt64, direction: String)] = [:]
     private var nextId: UInt32 = 1
     private var launcherHotkeyToken: String?
     private var switcherLifecycle = SwitcherLifecycle()
@@ -561,6 +489,92 @@ final class WindowManagementCoordinator {
 
     init(core: KeyrivenCore) {
         self.core = core
+        adapter.registry.onAppActivated = { [weak self] pid in
+            guard let self = self,
+                  let windowId = self.adapter.registry.focusedWindowId(forPid: pid)
+            else { return }
+            try? self.core.wmObserveFocus(windowId: windowId)
+        }
+        previewProvider.onInvalidated = { [weak self] in
+            guard let self = self else { return }
+            self.activePreviewGeneration &+= 1
+            if self.activePreviewGeneration == 0 { self.activePreviewGeneration = 1 }
+            self.removeSwitcherMonitors()
+            _ = self.switcherLifecycle.deactivate()
+            _ = try? self.core.wmSwitcher(op: "cancel", reverse: false)
+            self.hud.clearAndHide()
+        }
+        hud.onSelectWindow = { [weak self] id in
+            guard let self = self else { return }
+            _ = try? self.core.wmSwitcherSelect(windowId: id)
+            self.removeSwitcherMonitors()
+            _ = self.switcherLifecycle.deactivate()
+            self.hud.clearAndHide()
+            self.activateSwitcherTarget()
+        }
+        hud.onCloseWindow = { [weak self] id in
+            guard let self = self else { return }
+            guard self.switcherLifecycle.isActive else { return }
+            _ = self.refreshSnapshot()
+            guard let synced = try? self.core.wmSwitcherSync(),
+                  synced.active,
+                  synced.items.contains(where: { $0.id == id })
+            else {
+                self.cancelSwitcher()
+                return
+            }
+            guard let plan = try? self.core.wmSwitcherAction(action: "close", windowId: id) else {
+                self.cancelSwitcher()
+                return
+            }
+            if let error = self.adapter.apply(plan: plan) {
+                self.presentError(error)
+            } else {
+                _ = self.refreshSnapshot()
+                if let view = try? self.core.wmSwitcherSync(), view.active {
+                    self.presentSwitcherView(view)
+                } else {
+                    self.cancelSwitcher()
+                }
+            }
+        }
+        hud.onMinimizeWindow = { [weak self] id in
+            guard let self = self else { return }
+            guard self.switcherLifecycle.isActive else { return }
+            _ = self.refreshSnapshot()
+            guard let synced = try? self.core.wmSwitcherSync(),
+                  synced.active,
+                  synced.items.contains(where: { $0.id == id })
+            else {
+                self.cancelSwitcher()
+                return
+            }
+            guard let plan = try? self.core.wmSwitcherAction(action: "minimize", windowId: id) else {
+                self.cancelSwitcher()
+                return
+            }
+            if let error = self.adapter.apply(plan: plan) {
+                self.presentError(error)
+            } else {
+                _ = self.refreshSnapshot()
+                if let view = try? self.core.wmSwitcherSync(), view.active {
+                    // Advance selection off the minimized window to the next
+                    // non-minimized candidate so releasing Option doesn't
+                    // immediately undo the minimize.
+                    if let next = view.items.first(where: { $0.id != id && !$0.minimized }) {
+                        if let updated = try? self.core.wmSwitcherSelect(windowId: next.id), updated.active {
+                            self.presentSwitcherView(updated)
+                        } else {
+                            self.presentSwitcherView(view)
+                        }
+                    } else {
+                        self.cancelSwitcher()
+                    }
+                } else {
+                    self.cancelSwitcher()
+                }
+            }
+        }
     }
 
     deinit {
@@ -568,7 +582,9 @@ final class WindowManagementCoordinator {
     }
 
     func handlesHotKey(signature: OSType, id: UInt32) -> Bool {
-        let ids = Set(idToAction.keys).union(escapeHotKeyRefs.keys)
+        let ids = Set(idToAction.keys)
+            .union(escapeHotKeyRefs.keys)
+            .union(arrowHotKeyRefs.keys)
         return CarbonHotKeyRouter.shouldHandle(
             expectedSignature: Self.hotkeySignature,
             registeredIDs: ids,
@@ -579,6 +595,7 @@ final class WindowManagementCoordinator {
 
     func start(launcherHotkey: HotkeyBinding?) {
         launcherHotkeyToken = launcherHotkey?.token
+        adapter.registry.startObservingAppActivation()
         refreshCapabilities()
         applyRegistrations()
     }
@@ -590,9 +607,18 @@ final class WindowManagementCoordinator {
 
     @discardableResult
     func refreshCapabilities() -> CoreCapabilityReport? {
+        let apiAvailable: Bool
+        if #available(macOS 14.0, *) {
+            apiAvailable = true
+        } else {
+            apiAvailable = false
+        }
+        let screenGranted = previewProvider.isScreenRecordingAvailable
         let report = try? core.wmSetCapabilities(
             platform: "macos",
-            accessibilityGranted: adapter.isAccessibilityGranted
+            accessibilityGranted: adapter.isAccessibilityGranted,
+            screenRecordingGranted: screenGranted,
+            screenCaptureApiAvailable: apiAvailable
         )
         lastCapabilities = report
         return report
@@ -602,6 +628,7 @@ final class WindowManagementCoordinator {
     func refreshSnapshot() -> CoreWindowSnapshot {
         _ = refreshCapabilities()
         let snap = adapter.snapshot()
+        cachedMonitorCount = snap.monitors.count
         _ = try? core.wmSetSnapshot(snap)
         return snap
     }
@@ -613,7 +640,13 @@ final class WindowManagementCoordinator {
 
     func saveSettings(_ settings: CoreWindowSettings) -> Result<[CorePlannedShortcut], Error> {
         do {
-            _ = try core.wmSettingsSet(settings)
+            let saved = try core.wmSettingsSet(settings)
+            let adv = saved.advancedSwitcher ?? CoreAdvancedSwitcherSettings()
+            cachedAdvancedSettings = adv
+            previewProvider.cache.setMaxMegabytes(Int(adv.maxPreviewCacheMb))
+            if !saved.enabled || !adv.showPreviews {
+                previewProvider.clear()
+            }
             applyRegistrations()
             return .success(lastPlan)
         } catch {
@@ -659,9 +692,13 @@ final class WindowManagementCoordinator {
         )) ?? []
         var mutablePlan = plan
         guard data.settings.enabled else {
+            cachedAdvancedSettings = data.settings.advancedSwitcher ?? CoreAdvancedSwitcherSettings()
+            previewProvider.clear()
             lastPlan = mutablePlan
             return
         }
+        cachedAdvancedSettings = data.settings.advancedSwitcher ?? CoreAdvancedSwitcherSettings()
+        previewProvider.cache.setMaxMegabytes(Int(cachedAdvancedSettings.maxPreviewCacheMb))
         installHandlerIfNeeded()
         for index in mutablePlan.indices {
             guard mutablePlan[index].status == "ready",
@@ -692,6 +729,8 @@ final class WindowManagementCoordinator {
 
     func stop() {
         cancelSwitcher()
+        adapter.registry.stopObservingAppActivation()
+        previewProvider.clear()
         unregisterAllHotkeys()
         if let handler = handlerRef {
             RemoveEventHandler(handler)
@@ -718,7 +757,7 @@ final class WindowManagementCoordinator {
         unregisterEscapeHotKeys()
     }
 
-    private func registerEscapeHotKeys(forCarbonModifiers raw: UInt32) {
+    private func registerEscapeHotKeys(forCarbonModifiers raw: UInt32, generation: UInt64) {
         unregisterEscapeHotKeys()
         guard handlerRef != nil else { return }
         for mods in SwitcherLifecycle.escapeModifierCombinations(forCarbonModifiers: raw) {
@@ -734,16 +773,63 @@ final class WindowManagementCoordinator {
                 &ref
             )
             if status == noErr, let ref = ref {
-                escapeHotKeyRefs[id] = ref
+                escapeHotKeyRefs[id] = (ref: ref, generation: generation)
             }
         }
     }
 
     private func unregisterEscapeHotKeys() {
-        for ref in escapeHotKeyRefs.values {
-            UnregisterEventHotKey(ref)
+        for entry in escapeHotKeyRefs.values {
+            UnregisterEventHotKey(entry.ref)
         }
         escapeHotKeyRefs.removeAll()
+    }
+
+    private func registerArrowHotKeys(forCarbonModifiers raw: UInt32, generation: UInt64) {
+        unregisterArrowHotKeys()
+        guard handlerRef != nil else { return }
+        // Derive the primary hold mask (strip Shift) so releasing Shift while
+        // still holding e.g. Option after a reverse-start keeps arrow hotkeys
+        // intercepted instead of leaking to the foreground app.
+        let primaryHold = raw & UInt32(cmdKey | optionKey | controlKey)
+        let holdMods = primaryHold != 0 ? primaryHold : (raw & UInt32(shiftKey))
+        guard holdMods != 0 else { return }
+        var modCombos: [UInt32] = [holdMods]
+        let withShift = holdMods | UInt32(shiftKey)
+        if withShift != holdMods {
+            modCombos.append(withShift)
+        }
+        let arrows: [(keyCode: UInt32, direction: String)] = [
+            (123, "left"),
+            (124, "right"),
+            (125, "down"),
+            (126, "up"),
+        ]
+        for arrow in arrows {
+            for mods in modCombos {
+                let id = allocateHotKeyID()
+                let hotKeyID = EventHotKeyID(signature: Self.hotkeySignature, id: id)
+                var ref: EventHotKeyRef?
+                let status = RegisterEventHotKey(
+                    arrow.keyCode,
+                    mods,
+                    hotKeyID,
+                    GetApplicationEventTarget(),
+                    0,
+                    &ref
+                )
+                if status == noErr, let ref = ref {
+                    arrowHotKeyRefs[id] = (ref: ref, generation: generation, direction: arrow.direction)
+                }
+            }
+        }
+    }
+
+    private func unregisterArrowHotKeys() {
+        for entry in arrowHotKeyRefs.values {
+            UnregisterEventHotKey(entry.ref)
+        }
+        arrowHotKeyRefs.removeAll()
     }
 
     private func installHandlerIfNeeded() {
@@ -768,12 +854,29 @@ final class WindowManagementCoordinator {
     }
 
     fileprivate func handleHotKey(id: UInt32) -> Bool {
-        if escapeHotKeyRefs[id] != nil {
+        if let esc = escapeHotKeyRefs[id] {
+            let gen = esc.generation
             if Thread.isMainThread {
-                cancelSwitcher()
+                cancelSwitcher(expectedGeneration: gen)
             } else {
                 DispatchQueue.main.async { [weak self] in
-                    self?.cancelSwitcher()
+                    self?.cancelSwitcher(expectedGeneration: gen)
+                }
+            }
+            return true
+        }
+        if let arrow = arrowHotKeyRefs[id] {
+            let gen = arrow.generation
+            let dir = arrow.direction
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self,
+                      self.switcherLifecycle.isActive,
+                      self.switcherLifecycle.generation == gen
+                else { return }
+                if let view = try? self.core.wmSwitcherNavigate(direction: dir, columns: max(1, self.hud.columnCount)),
+                   view.active
+                {
+                    self.presentSwitcherView(view)
                 }
             }
             return true
@@ -809,6 +912,10 @@ final class WindowManagementCoordinator {
     private func advanceSwitcher(reverse: Bool, binding: HotkeyBinding?) {
         let wasActive = switcherLifecycle.isActive
         _ = refreshSnapshot()
+        if wasActive && !switcherLifecycle.isActive {
+            // Session was invalidated (e.g., permission loss or lock) during refresh.
+            return
+        }
         if let caps = lastCapabilities,
            caps.operations.first(where: { $0.op == "mru_switcher" })?.status != "supported"
         {
@@ -825,6 +932,7 @@ final class WindowManagementCoordinator {
             return
         }
         if !wasActive {
+            activePreviewGeneration = previewProvider.beginSessionGeneration()
             let carbonMods = binding?.modifiers ?? UInt32(optionKey)
             let liveFlags = Self.currentSessionFlags()
             switch switcherLifecycle.begin(carbonModifiers: carbonMods, currentFlags: liveFlags) {
@@ -837,16 +945,58 @@ final class WindowManagementCoordinator {
                 installSwitcherMonitors(generation: generation, carbonModifiers: carbonMods)
             }
         }
-        hud.show(view: view)
+        presentSwitcherView(view)
+    }
+
+    private func presentSwitcherView(_ view: CoreSwitcherView) {
+        let adv = cachedAdvancedSettings
+        let mode = SwitcherLayoutMode(raw: adv.layout)
+        var appIcons: [String: NSImage] = [:]
+        var thumbnails: [String: NSImage] = [:]
+        let allowPreviews = adv.showPreviews && previewProvider.isScreenRecordingAvailable
+        for item in view.items {
+            appIcons[item.id] = previewProvider.appIcon(for: item)
+            if allowPreviews, let cached = previewProvider.cachedPreview(forKey: item.id) {
+                thumbnails[item.id] = cached
+            }
+        }
+        hud.show(
+            view: view,
+            layoutMode: mode,
+            showDisplayBadges: adv.showDisplayBadges,
+            monitorCount: cachedMonitorCount,
+            showDelayMs: adv.showDelayMs,
+            thumbnails: thumbnails,
+            appIcons: appIcons
+        )
+        if allowPreviews {
+            let gen = activePreviewGeneration
+            var cgMap: [String: CGWindowID] = [:]
+            for item in view.items {
+                if let cgId = adapter.registry.cgWindowID(forWindowId: item.id) {
+                    cgMap[item.id] = cgId
+                }
+            }
+            previewProvider.requestPreviews(
+                for: view.items,
+                cgWindowIDs: cgMap,
+                generation: gen
+            ) { [weak self] windowId, image in
+                guard let self = self, self.switcherLifecycle.isActive, self.activePreviewGeneration == gen else {
+                    return
+                }
+                self.hud.updateThumbnail(image, forWindowId: windowId)
+            }
+        }
     }
 
     private func installSwitcherMonitors(generation: UInt64, carbonModifiers: UInt32) {
         removeSwitcherMonitors()
-        // Register chorded Escape (e.g. Option+Esc / Option+Shift+Esc) plus bare
-        // Escape only while the HUD is open so Esc cancels even when another app
-        // owns focus. Always keep the passive global keyDown monitor as fallback
-        // for conflicting Escape chords or unexpected modifiers (zero event taps).
-        registerEscapeHotKeys(forCarbonModifiers: carbonModifiers)
+        // Register chorded Escape and arrow hotkeys only while the HUD is open
+        // so presses do not leak to the foreground application. Every callback
+        // is guarded by `generation` so stale queued events are ignored.
+        registerEscapeHotKeys(forCarbonModifiers: carbonModifiers, generation: generation)
+        registerArrowHotKeys(forCarbonModifiers: carbonModifiers, generation: generation)
         switcherLocalFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
             self?.handleSwitcherFlagsChanged(generation: generation, flags: event.modifierFlags)
             return event
@@ -855,15 +1005,28 @@ final class WindowManagementCoordinator {
             self?.handleSwitcherFlagsChanged(generation: generation, flags: event.modifierFlags)
         }
         switcherLocalKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self = self,
+                  self.switcherLifecycle.isActive,
+                  self.switcherLifecycle.generation == generation
+            else { return event }
             if event.keyCode == 53 {
-                self?.cancelSwitcher(expectedGeneration: generation)
+                self.cancelSwitcher(expectedGeneration: generation)
+                return nil
+            }
+            if self.handleSwitcherArrowKey(keyCode: event.keyCode, generation: generation) {
                 return nil
             }
             return event
         }
         switcherGlobalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self = self,
+                  self.switcherLifecycle.isActive,
+                  self.switcherLifecycle.generation == generation
+            else { return }
             if event.keyCode == 53 {
-                self?.cancelSwitcher(expectedGeneration: generation)
+                self.cancelSwitcher(expectedGeneration: generation)
+            } else {
+                _ = self.handleSwitcherArrowKey(keyCode: event.keyCode, generation: generation)
             }
         }
         let timer = Timer(timeInterval: 0.04, repeats: true) { [weak self] _ in
@@ -877,8 +1040,29 @@ final class WindowManagementCoordinator {
         switcherReleaseTimer = timer
     }
 
+    private func handleSwitcherArrowKey(keyCode: UInt16, generation: UInt64) -> Bool {
+        guard switcherLifecycle.isActive, switcherLifecycle.generation == generation else {
+            return false
+        }
+        let direction: String
+        switch keyCode {
+        case 123: direction = "left"
+        case 124: direction = "right"
+        case 125: direction = "down"
+        case 126: direction = "up"
+        default: return false
+        }
+        if let view = try? core.wmSwitcherNavigate(direction: direction, columns: max(1, hud.columnCount)),
+           view.active
+        {
+            presentSwitcherView(view)
+        }
+        return true
+    }
+
     private func removeSwitcherMonitors() {
         unregisterEscapeHotKeys()
+        unregisterArrowHotKeys()
         switcherReleaseTimer?.invalidate()
         switcherReleaseTimer = nil
         if let m = switcherLocalFlagsMonitor { NSEvent.removeMonitor(m); switcherLocalFlagsMonitor = nil }
@@ -899,6 +1083,10 @@ final class WindowManagementCoordinator {
     }
 
     private func activateSwitcherTarget() {
+        defer {
+            hud.clearAndHide()
+            previewProvider.clear()
+        }
         _ = refreshSnapshot()
         guard let res = try? core.wmSwitcher(op: "release"),
               let decision = res.decision
@@ -926,8 +1114,9 @@ final class WindowManagementCoordinator {
             _ = switcherLifecycle.deactivate()
         }
         removeSwitcherMonitors()
-        hud.hide()
+        hud.clearAndHide()
         _ = try? core.wmSwitcher(op: "cancel")
+        previewProvider.clear()
     }
 
     private func presentError(_ message: String) {
@@ -971,17 +1160,25 @@ final class WindowManagementSettingsWindowController: NSWindowController, NSWind
     private let coordinator: WindowManagementCoordinator
     private let enabledCheckbox = NSButton(checkboxWithTitle: "Enable optional window management and global shortcuts", target: nil, action: nil)
     private let minimizedCheckbox = NSButton(checkboxWithTitle: "Include minimized windows in MRU switcher", target: nil, action: nil)
+    private let includeHiddenCheckbox = NSButton(checkboxWithTitle: "Include hidden apps in switcher", target: nil, action: nil)
+    private let includeFullscreenCheckbox = NSButton(checkboxWithTitle: "Include fullscreen windows in switcher", target: nil, action: nil)
+    private let showPreviewsCheckbox = NSButton(checkboxWithTitle: "Show live per-window thumbnails (memory-only, macOS 14+)", target: nil, action: nil)
+    private let showDisplayBadgesCheckbox = NSButton(checkboxWithTitle: "Show display badges when multiple monitors are connected", target: nil, action: nil)
+    private let layoutPopup = NSPopUpButton()
+    private let delayPopup = NSPopUpButton()
+    private let screenRecordingLabel = NSTextField(wrappingLabelWithString: "")
     private let permissionLabel = NSTextField(wrappingLabelWithString: "")
     private let statusLabel = NSTextField(wrappingLabelWithString: "")
     private let shortcutsStack = NSStackView()
     private var shortcutFields: [String: NSTextField] = [:]
     private var conflictLabels: [String: NSTextField] = [:]
     private var currentDefaults: [String: String] = [:]
+    private var currentAdvanced = CoreAdvancedSwitcherSettings()
 
     init(coordinator: WindowManagementCoordinator) {
         self.coordinator = coordinator
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 620, height: 640),
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 740),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
@@ -1009,6 +1206,32 @@ final class WindowManagementSettingsWindowController: NSWindowController, NSWind
         content.addSubview(enabledCheckbox)
         minimizedCheckbox.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(minimizedCheckbox)
+        includeHiddenCheckbox.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(includeHiddenCheckbox)
+        includeFullscreenCheckbox.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(includeFullscreenCheckbox)
+        showPreviewsCheckbox.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(showPreviewsCheckbox)
+        showDisplayBadgesCheckbox.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(showDisplayBadgesCheckbox)
+
+        let layoutLabel = NSTextField(labelWithString: "Switcher layout:")
+        layoutLabel.translatesAutoresizingMaskIntoConstraints = false
+        layoutLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        content.addSubview(layoutLabel)
+
+        layoutPopup.translatesAutoresizingMaskIntoConstraints = false
+        layoutPopup.addItems(withTitles: ["Grid", "Strip", "List"])
+        content.addSubview(layoutPopup)
+
+        let delayLabel = NSTextField(labelWithString: "Show delay:")
+        delayLabel.translatesAutoresizingMaskIntoConstraints = false
+        delayLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        content.addSubview(delayLabel)
+
+        delayPopup.translatesAutoresizingMaskIntoConstraints = false
+        delayPopup.addItems(withTitles: ["0 ms", "80 ms", "150 ms", "250 ms"])
+        content.addSubview(delayPopup)
 
         permissionLabel.translatesAutoresizingMaskIntoConstraints = false
         permissionLabel.font = NSFont.systemFont(ofSize: 12)
@@ -1017,12 +1240,24 @@ final class WindowManagementSettingsWindowController: NSWindowController, NSWind
 
         let requestBtn = NSButton(title: "Request Accessibility…", target: self, action: #selector(requestPermission(_:)))
         requestBtn.translatesAutoresizingMaskIntoConstraints = false
-        let openSettingsBtn = NSButton(title: "Open System Settings…", target: self, action: #selector(openSystemSettings(_:)))
+        let openSettingsBtn = NSButton(title: "Open Accessibility Settings…", target: self, action: #selector(openSystemSettings(_:)))
         openSettingsBtn.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(requestBtn)
         content.addSubview(openSettingsBtn)
 
-        let hint = NSTextField(wrappingLabelWithString: "Per-action shortcuts (e.g. option+tab, ctrl+alt+left; leave blank to unbind). Cmd+Tab, Cmd+Space and occupied shortcuts are never stolen.")
+        screenRecordingLabel.translatesAutoresizingMaskIntoConstraints = false
+        screenRecordingLabel.font = NSFont.systemFont(ofSize: 12)
+        screenRecordingLabel.textColor = .secondaryLabelColor
+        content.addSubview(screenRecordingLabel)
+
+        let requestScreenBtn = NSButton(title: "Grant Screen Recording…", target: self, action: #selector(requestScreenRecording(_:)))
+        requestScreenBtn.translatesAutoresizingMaskIntoConstraints = false
+        let openScreenBtn = NSButton(title: "Open Screen Recording…", target: self, action: #selector(openScreenRecordingSettings(_:)))
+        openScreenBtn.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(requestScreenBtn)
+        content.addSubview(openScreenBtn)
+
+        let hint = NSTextField(wrappingLabelWithString: "Per-action shortcuts (default Option+Tab; leave blank to unbind). Cmd+Tab, Cmd+Space and occupied shortcuts are never stolen.")
         hint.translatesAutoresizingMaskIntoConstraints = false
         hint.font = NSFont.systemFont(ofSize: 11.5)
         hint.textColor = .secondaryLabelColor
@@ -1054,20 +1289,43 @@ final class WindowManagementSettingsWindowController: NSWindowController, NSWind
         content.addSubview(saveBtn)
 
         NSLayoutConstraint.activate([
-            heading.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
+            heading.topAnchor.constraint(equalTo: content.topAnchor, constant: 18),
             heading.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
-            enabledCheckbox.topAnchor.constraint(equalTo: heading.bottomAnchor, constant: 12),
+            enabledCheckbox.topAnchor.constraint(equalTo: heading.bottomAnchor, constant: 10),
             enabledCheckbox.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
-            minimizedCheckbox.topAnchor.constraint(equalTo: enabledCheckbox.bottomAnchor, constant: 6),
+            minimizedCheckbox.topAnchor.constraint(equalTo: enabledCheckbox.bottomAnchor, constant: 5),
             minimizedCheckbox.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
-            permissionLabel.topAnchor.constraint(equalTo: minimizedCheckbox.bottomAnchor, constant: 10),
+            includeHiddenCheckbox.topAnchor.constraint(equalTo: minimizedCheckbox.bottomAnchor, constant: 5),
+            includeHiddenCheckbox.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
+            includeFullscreenCheckbox.topAnchor.constraint(equalTo: includeHiddenCheckbox.bottomAnchor, constant: 5),
+            includeFullscreenCheckbox.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
+            showPreviewsCheckbox.topAnchor.constraint(equalTo: includeFullscreenCheckbox.bottomAnchor, constant: 8),
+            showPreviewsCheckbox.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
+            showDisplayBadgesCheckbox.topAnchor.constraint(equalTo: showPreviewsCheckbox.bottomAnchor, constant: 5),
+            showDisplayBadgesCheckbox.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
+            layoutLabel.topAnchor.constraint(equalTo: showDisplayBadgesCheckbox.bottomAnchor, constant: 10),
+            layoutLabel.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
+            layoutPopup.centerYAnchor.constraint(equalTo: layoutLabel.centerYAnchor),
+            layoutPopup.leadingAnchor.constraint(equalTo: layoutLabel.trailingAnchor, constant: 8),
+            delayLabel.centerYAnchor.constraint(equalTo: layoutLabel.centerYAnchor),
+            delayLabel.leadingAnchor.constraint(equalTo: layoutPopup.trailingAnchor, constant: 20),
+            delayPopup.centerYAnchor.constraint(equalTo: layoutLabel.centerYAnchor),
+            delayPopup.leadingAnchor.constraint(equalTo: delayLabel.trailingAnchor, constant: 8),
+            permissionLabel.topAnchor.constraint(equalTo: layoutPopup.bottomAnchor, constant: 12),
             permissionLabel.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
             permissionLabel.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
-            requestBtn.topAnchor.constraint(equalTo: permissionLabel.bottomAnchor, constant: 8),
+            requestBtn.topAnchor.constraint(equalTo: permissionLabel.bottomAnchor, constant: 6),
             requestBtn.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
             openSettingsBtn.centerYAnchor.constraint(equalTo: requestBtn.centerYAnchor),
             openSettingsBtn.leadingAnchor.constraint(equalTo: requestBtn.trailingAnchor, constant: 8),
-            hint.topAnchor.constraint(equalTo: requestBtn.bottomAnchor, constant: 12),
+            screenRecordingLabel.topAnchor.constraint(equalTo: requestBtn.bottomAnchor, constant: 10),
+            screenRecordingLabel.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
+            screenRecordingLabel.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+            requestScreenBtn.topAnchor.constraint(equalTo: screenRecordingLabel.bottomAnchor, constant: 6),
+            requestScreenBtn.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
+            openScreenBtn.centerYAnchor.constraint(equalTo: requestScreenBtn.centerYAnchor),
+            openScreenBtn.leadingAnchor.constraint(equalTo: requestScreenBtn.trailingAnchor, constant: 8),
+            hint.topAnchor.constraint(equalTo: requestScreenBtn.bottomAnchor, constant: 12),
             hint.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
             hint.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
             scroll.topAnchor.constraint(equalTo: hint.bottomAnchor, constant: 8),
@@ -1094,11 +1352,34 @@ final class WindowManagementSettingsWindowController: NSWindowController, NSWind
 
     private func reload() {
         let caps = coordinator.refreshCapabilities()
-        permissionLabel.stringValue = caps.map { "\($0.summary) \($0.setupGuidance)" } ?? "Accessibility status unavailable."
+        permissionLabel.stringValue = caps.map { "Accessibility: \($0.summary)" } ?? "Accessibility status unavailable."
+        if #available(macOS 14.0, *) {
+            screenRecordingLabel.stringValue = coordinator.previewProvider.isScreenRecordingAvailable
+                ? "Screen Recording: Granted (live memory-only per-window thumbnails active)."
+                : "Screen Recording: Not granted (optional — switcher uses crisp app icons until granted)."
+        } else {
+            screenRecordingLabel.stringValue = "Screen Recording: Requires macOS 14+ (icons-only fallback active)."
+        }
         guard let loaded = coordinator.settingsAndDefaults() else { return }
         currentDefaults = loaded.defaults.shortcuts
+        currentAdvanced = loaded.settings.advancedSwitcher ?? CoreAdvancedSwitcherSettings()
         enabledCheckbox.state = loaded.settings.enabled ? .on : .off
         minimizedCheckbox.state = loaded.settings.includeMinimizedInSwitcher ? .on : .off
+        includeHiddenCheckbox.state = currentAdvanced.includeHidden ? .on : .off
+        includeFullscreenCheckbox.state = currentAdvanced.includeFullscreen ? .on : .off
+        showPreviewsCheckbox.state = currentAdvanced.showPreviews ? .on : .off
+        showDisplayBadgesCheckbox.state = currentAdvanced.showDisplayBadges ? .on : .off
+        switch currentAdvanced.layout.lowercased() {
+        case "strip": layoutPopup.selectItem(at: 1)
+        case "list": layoutPopup.selectItem(at: 2)
+        default: layoutPopup.selectItem(at: 0)
+        }
+        switch currentAdvanced.showDelayMs {
+        case 0: delayPopup.selectItem(at: 0)
+        case 150: delayPopup.selectItem(at: 2)
+        case 250...: delayPopup.selectItem(at: 3)
+        default: delayPopup.selectItem(at: 1)
+        }
 
         coordinator.applyRegistrations()
         for sub in shortcutsStack.arrangedSubviews {
@@ -1159,6 +1440,15 @@ final class WindowManagementSettingsWindowController: NSWindowController, NSWind
         coordinator.adapter.openAccessibilitySettings()
     }
 
+    @objc private func requestScreenRecording(_ sender: Any?) {
+        _ = coordinator.previewProvider.requestScreenRecordingAccess()
+        reload()
+    }
+
+    @objc private func openScreenRecordingSettings(_ sender: Any?) {
+        coordinator.previewProvider.openScreenRecordingSettings()
+    }
+
     @objc private func resetDefaults(_ sender: Any?) {
         for (action, field) in shortcutFields {
             field.stringValue = currentDefaults[action] ?? ""
@@ -1172,10 +1462,35 @@ final class WindowManagementSettingsWindowController: NSWindowController, NSWind
         for (action, field) in shortcutFields {
             map[action] = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         }
+        let selectedLayout: String
+        switch layoutPopup.indexOfSelectedItem {
+        case 1: selectedLayout = "strip"
+        case 2: selectedLayout = "list"
+        default: selectedLayout = "grid"
+        }
+        let selectedDelay: UInt32
+        switch delayPopup.indexOfSelectedItem {
+        case 0: selectedDelay = 0
+        case 2: selectedDelay = 150
+        case 3: selectedDelay = 250
+        default: selectedDelay = 80
+        }
+        let advanced = CoreAdvancedSwitcherSettings(
+            layout: selectedLayout,
+            showPreviews: showPreviewsCheckbox.state == .on,
+            showDisplayBadges: showDisplayBadgesCheckbox.state == .on,
+            showDelayMs: selectedDelay,
+            includeHidden: includeHiddenCheckbox.state == .on,
+            includeFullscreen: includeFullscreenCheckbox.state == .on,
+            excludedApps: currentAdvanced.excludedApps,
+            maxPreviewCacheMb: currentAdvanced.maxPreviewCacheMb,
+            optInAltTabLinux: currentAdvanced.optInAltTabLinux
+        )
         let settings = CoreWindowSettings(
             enabled: enabledCheckbox.state == .on,
             shortcuts: map,
-            includeMinimizedInSwitcher: minimizedCheckbox.state == .on
+            includeMinimizedInSwitcher: minimizedCheckbox.state == .on,
+            advancedSwitcher: advanced
         )
         switch coordinator.saveSettings(settings) {
         case .success(let plan):

@@ -417,6 +417,16 @@ fn gsettings_key_name(key: &str) -> &str {
 
 /// Conservative OS-reserved chord guard. Keyriven never registers these.
 pub fn os_reserved_reason(platform: PlatformKind, chord: &ShortcutChord) -> Option<&'static str> {
+    os_reserved_reason_for(platform, chord, false)
+}
+
+/// OS-reserved chord guard honoring explicit Linux `opt_in_alt_tab_linux`.
+/// `cmd+tab` on macOS and `alt+tab` on Windows are ALWAYS reserved.
+pub fn os_reserved_reason_for(
+    platform: PlatformKind,
+    chord: &ShortcutChord,
+    opt_in_alt_tab_linux: bool,
+) -> Option<&'static str> {
     match platform {
         PlatformKind::MacOs => {
             if chord.meta && !chord.ctrl && !chord.alt && chord.key == "tab" {
@@ -462,7 +472,7 @@ pub fn os_reserved_reason(platform: PlatformKind, chord: &ShortcutChord) -> Opti
         PlatformKind::LinuxX11
         | PlatformKind::LinuxWaylandGnome
         | PlatformKind::LinuxWaylandGeneric => {
-            if chord.alt && !chord.ctrl && chord.key == "tab" {
+            if !opt_in_alt_tab_linux && chord.alt && !chord.ctrl && chord.key == "tab" {
                 return Some("Reserved by desktop window switcher (Alt+Tab).");
             }
             if chord.meta
@@ -503,6 +513,107 @@ pub fn default_shortcut_map(platform: PlatformKind) -> BTreeMap<String, String> 
     map
 }
 
+fn default_switcher_layout() -> String {
+    "grid".to_string()
+}
+
+fn default_show_delay_ms() -> u32 {
+    80
+}
+
+fn default_max_preview_cache_mb() -> u32 {
+    64
+}
+
+/// Configuration for the AltTab-style individual-window preview switcher.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdvancedSwitcherSettings {
+    /// `"grid"` | `"strip"` | `"list"`
+    #[serde(default = "default_switcher_layout")]
+    pub layout: String,
+    #[serde(default = "default_true")]
+    pub show_previews: bool,
+    #[serde(default = "default_true")]
+    pub show_display_badges: bool,
+    #[serde(default = "default_show_delay_ms")]
+    pub show_delay_ms: u32,
+    #[serde(default = "default_true")]
+    pub include_hidden: bool,
+    #[serde(default = "default_true")]
+    pub include_fullscreen: bool,
+    /// Case-insensitive app names or bundle/desktop IDs excluded from the switcher.
+    #[serde(default)]
+    pub excluded_apps: Vec<String>,
+    #[serde(default = "default_max_preview_cache_mb")]
+    pub max_preview_cache_mb: u32,
+    /// Explicit Linux opt-in to allow `Alt+Tab` takeover (never applies to macOS/Windows).
+    #[serde(default)]
+    pub opt_in_alt_tab_linux: bool,
+}
+
+impl Default for AdvancedSwitcherSettings {
+    fn default() -> Self {
+        Self {
+            layout: default_switcher_layout(),
+            show_previews: true,
+            show_display_badges: true,
+            show_delay_ms: default_show_delay_ms(),
+            include_hidden: true,
+            include_fullscreen: true,
+            excluded_apps: Vec::new(),
+            max_preview_cache_mb: default_max_preview_cache_mb(),
+            opt_in_alt_tab_linux: false,
+        }
+    }
+}
+
+impl AdvancedSwitcherSettings {
+    pub fn normalized(&self) -> Self {
+        let layout = match self.layout.trim().to_ascii_lowercase().as_str() {
+            "strip" => "strip".to_string(),
+            "list" => "list".to_string(),
+            _ => "grid".to_string(),
+        };
+        let mut excluded_apps = Vec::new();
+        for item in &self.excluded_apps {
+            let trimmed = item.trim();
+            if !trimmed.is_empty()
+                && !excluded_apps
+                    .iter()
+                    .any(|e: &String| e.eq_ignore_ascii_case(trimmed))
+            {
+                excluded_apps.push(trimmed.to_string());
+            }
+        }
+        Self {
+            layout,
+            show_previews: self.show_previews,
+            show_display_badges: self.show_display_badges,
+            show_delay_ms: self.show_delay_ms.clamp(0, 1000),
+            include_hidden: self.include_hidden,
+            include_fullscreen: self.include_fullscreen,
+            excluded_apps,
+            max_preview_cache_mb: self.max_preview_cache_mb.clamp(16, 512),
+            opt_in_alt_tab_linux: self.opt_in_alt_tab_linux,
+        }
+    }
+
+    pub fn is_app_excluded(&self, app_name: &str, app_id: Option<&str>) -> bool {
+        if self.excluded_apps.is_empty() {
+            return false;
+        }
+        let name_lower = app_name.trim().to_ascii_lowercase();
+        let id_lower = app_id.map(|s| s.trim().to_ascii_lowercase());
+        self.excluded_apps.iter().any(|pattern| {
+            let pat = pattern.trim().to_ascii_lowercase();
+            !pat.is_empty()
+                && ((!name_lower.is_empty() && name_lower == pat)
+                    || id_lower.as_deref().is_some_and(|id| !id.is_empty() && id == pat))
+        })
+    }
+}
+
 /// Persisted window-management settings (opt-in; zero window titles stored).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -517,6 +628,9 @@ pub struct WindowSettings {
     /// Whether minimized windows appear in the MRU switcher.
     #[serde(default = "default_true")]
     pub include_minimized_in_switcher: bool,
+    /// AltTab-style individual-window preview switcher settings.
+    #[serde(default)]
+    pub advanced_switcher: AdvancedSwitcherSettings,
 }
 
 fn default_true() -> bool {
@@ -529,6 +643,7 @@ impl Default for WindowSettings {
             enabled: false,
             shortcuts: BTreeMap::new(),
             include_minimized_in_switcher: true,
+            advanced_switcher: AdvancedSwitcherSettings::default(),
         }
     }
 }
@@ -539,6 +654,7 @@ impl WindowSettings {
             enabled: false,
             shortcuts: default_shortcut_map(platform),
             include_minimized_in_switcher: true,
+            advanced_switcher: AdvancedSwitcherSettings::default(),
         }
     }
 
@@ -553,6 +669,7 @@ impl WindowSettings {
             enabled: self.enabled,
             shortcuts,
             include_minimized_in_switcher: self.include_minimized_in_switcher,
+            advanced_switcher: self.advanced_switcher.normalized(),
         }
     }
 
@@ -579,6 +696,7 @@ impl WindowSettings {
             enabled: self.enabled,
             shortcuts,
             include_minimized_in_switcher: self.include_minimized_in_switcher,
+            advanced_switcher: self.advanced_switcher.normalized(),
         })
     }
 }
@@ -657,7 +775,11 @@ pub fn plan_shortcuts(
             continue;
         };
 
-        let conflict_reason = if let Some(reason) = os_reserved_reason(platform, &chord) {
+        let conflict_reason = if let Some(reason) = os_reserved_reason_for(
+            platform,
+            &chord,
+            effective.advanced_switcher.opt_in_alt_tab_linux,
+        ) {
             Some(reason.to_string())
         } else if launcher_chord.as_ref() == Some(&chord) {
             Some("Conflicts with Keyriven's launcher shortcut.".to_string())
@@ -716,6 +838,7 @@ pub fn load_window_settings(path: Option<&Path>) -> (WindowSettings, Option<Stri
                     enabled: stored.data.enabled,
                     shortcuts: BTreeMap::new(),
                     include_minimized_in_switcher: stored.data.include_minimized_in_switcher,
+                    advanced_switcher: stored.data.advanced_switcher.normalized(),
                 };
                 for (k, v) in stored.data.shortcuts {
                     if let Some(action) = WindowShortcutAction::parse(&k) {
@@ -965,5 +1088,73 @@ mod tests {
         assert!(!fallback.enabled);
         assert!(diag.is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_settings_deserialize_with_advanced_defaults_and_opt_in_linux_alt_tab() {
+        let dir = std::env::temp_dir().join(format!(
+            "keyriven-wm-legacy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(WM_SETTINGS_FILENAME);
+        let legacy = r#"{"version":1,"enabled":true,"shortcuts":{"switcher_next":"option+tab"},"includeMinimizedInSwitcher":false}"#;
+        std::fs::write(&path, legacy).unwrap();
+        let (loaded, diag) = load_window_settings(Some(&path));
+        assert!(diag.is_none());
+        assert!(loaded.enabled);
+        assert!(!loaded.include_minimized_in_switcher);
+        assert_eq!(loaded.advanced_switcher.layout, "grid");
+        assert!(loaded.advanced_switcher.show_previews);
+        assert!(loaded.advanced_switcher.show_display_badges);
+        assert_eq!(loaded.advanced_switcher.show_delay_ms, 80);
+        assert_eq!(loaded.advanced_switcher.max_preview_cache_mb, 64);
+        assert!(!loaded.advanced_switcher.opt_in_alt_tab_linux);
+
+        // macOS Cmd+Tab and Windows Alt+Tab stay ALWAYS reserved even if opt_in_alt_tab_linux is true.
+        assert!(os_reserved_reason_for(
+            PlatformKind::MacOs,
+            &ShortcutChord::parse("cmd+tab").unwrap(),
+            true
+        )
+        .is_some());
+        assert!(os_reserved_reason_for(
+            PlatformKind::Windows,
+            &ShortcutChord::parse("alt+tab").unwrap(),
+            true
+        )
+        .is_some());
+        // Linux Alt+Tab is blocked by default and allowed ONLY with explicit opt-in.
+        let alt_tab = ShortcutChord::parse("alt+tab").unwrap();
+        assert!(os_reserved_reason_for(PlatformKind::LinuxX11, &alt_tab, false).is_some());
+        assert!(os_reserved_reason_for(PlatformKind::LinuxX11, &alt_tab, true).is_none());
+        assert!(
+            os_reserved_reason_for(PlatformKind::LinuxWaylandGnome, &alt_tab, true).is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advanced_switcher_clamps_and_matches_excluded_apps() {
+        let adv = AdvancedSwitcherSettings {
+            layout: "INVALID".to_string(),
+            show_delay_ms: 9999,
+            max_preview_cache_mb: 1,
+            excluded_apps: vec!["  OBS ".to_string(), "obs".to_string(), "com.example.App".to_string()],
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(adv.layout, "grid");
+        assert_eq!(adv.show_delay_ms, 1000);
+        assert_eq!(adv.max_preview_cache_mb, 16);
+        assert_eq!(adv.excluded_apps.len(), 2);
+        assert!(adv.is_app_excluded("obs", None));
+        assert!(adv.is_app_excluded("Other", Some("COM.EXAMPLE.APP")));
+        assert!(!adv.is_app_excluded("VS Code", Some("com.microsoft.VSCode")));
     }
 }

@@ -1753,6 +1753,12 @@ mod tests {
             minimized: false,
             maximized: false,
             active: false,
+            app_id: None,
+            workspace_ids: Vec::new(),
+            on_all_workspaces: false,
+            hidden: false,
+            fullscreen: false,
+            display_name: None,
         }];
         let on = compute_rows_with_windows(&base, true, &wins, None);
         assert!(matches!(&on[0], RowKind::Window { id, .. } if id == "w1"));

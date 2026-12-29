@@ -13,11 +13,20 @@ final class WindowManagementTests: XCTestCase {
 
         let caps = try core.wmSetCapabilities(platform: "macos", accessibilityGranted: true)
         XCTAssertEqual(caps.platform, "macos")
-        XCTAssertTrue(caps.operations.allSatisfy { $0.status == "supported" })
+        XCTAssertEqual(caps.operations.first { $0.op == "move_resize" }?.status, "supported")
+        XCTAssertEqual(caps.operations.first { $0.op == "icons" }?.status, "supported")
+        XCTAssertEqual(caps.operations.first { $0.op == "overlay_hud" }?.status, "supported")
+        XCTAssertEqual(caps.operations.first { $0.op == "thumbnails" }?.status, "permission_required")
+        XCTAssertEqual(caps.operations.first { $0.op == "workspaces" }?.status, "unsupported")
 
         var (settings, defaults, _) = try core.wmSettingsGet(platform: "macos")
         XCTAssertFalse(settings.enabled)
         XCTAssertEqual(defaults.shortcuts["switcher_next"], "option+tab")
+        XCTAssertEqual(defaults.shortcuts["switcher_prev"], "option+shift+tab")
+        XCTAssertEqual(defaults.advancedSwitcher?.layout, "grid")
+        XCTAssertEqual(defaults.advancedSwitcher?.showPreviews, true)
+        XCTAssertEqual(defaults.advancedSwitcher?.showDisplayBadges, true)
+        XCTAssertEqual(defaults.advancedSwitcher?.showDelayMs, 80)
         settings.enabled = true
         _ = try core.wmSettingsSet(settings)
 
@@ -99,5 +108,41 @@ final class WindowManagementTests: XCTestCase {
             encoding: .utf8
         )
         XCTAssertFalse(wmDisk.contains("Local Secret Tab"))
+    }
+
+    func testBridgeScreenRecordingCapabilityAndSelectedWindowCloseBeforeRelease() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("keyriven-wm-reg-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let core = try KeyrivenCore(usagePath: dir.appendingPathComponent("usage.json").path)
+        let caps = try core.wmSetCapabilities(
+            platform: "macos",
+            accessibilityGranted: true,
+            screenRecordingGranted: true
+        )
+        XCTAssertEqual(caps.operations.first { $0.op == "thumbnails" }?.status, "supported")
+
+        let mon = CoreMonitorInfo(
+            id: "m1",
+            name: "Main",
+            frame: CoreRect(x: 0, y: 0, width: 1440, height: 900),
+            workArea: CoreRect(x: 0, y: 24, width: 1440, height: 876),
+            scaleFactor: 2.0,
+            primary: true
+        )
+        let w1 = CoreWindowInfo(id: "w1", pid: 10, appName: "App1", title: "One", monitorId: "m1", active: true)
+        let w2 = CoreWindowInfo(id: "w2", pid: 20, appName: "App2", title: "Two", monitorId: "m1")
+        let w3 = CoreWindowInfo(id: "w3", pid: 30, appName: "App3", title: "Three", monitorId: "m1")
+
+        _ = try core.wmSetSnapshot(CoreWindowSnapshot(windows: [w1, w2, w3], monitors: [mon], activeWindowId: "w1"))
+        let (beginView, _) = try core.wmSwitcher(op: "begin", reverse: false)
+        XCTAssertEqual(beginView?.selectedId, "w2")
+
+        // Selected window closes right before modifier release.
+        _ = try core.wmSetSnapshot(CoreWindowSnapshot(windows: [w1, w3], monitors: [mon], activeWindowId: "w1"))
+        let (_, decision) = try core.wmSwitcher(op: "release")
+        XCTAssertEqual(decision?.status, "unavailable")
     }
 }

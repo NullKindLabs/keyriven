@@ -107,12 +107,78 @@ pub enum SwitcherDecision {
     },
 }
 
+/// Direction for spatial keyboard navigation inside the switcher HUD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitcherNavDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl SwitcherNavDirection {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            "up" => Some(Self::Up),
+            "down" => Some(Self::Down),
+            _ => None,
+        }
+    }
+}
+
+/// Filtering policy for switcher candidates (never groups windows of the same app).
+#[derive(Debug, Clone, Default)]
+pub struct SwitcherFilterPolicy {
+    pub include_minimized: bool,
+    pub include_hidden: bool,
+    pub include_fullscreen: bool,
+    pub excluded_apps: Vec<String>,
+}
+
+impl SwitcherFilterPolicy {
+    pub fn allows(&self, window: &WindowInfo) -> bool {
+        if !self.include_minimized && window.minimized {
+            return false;
+        }
+        if !self.include_hidden && window.hidden {
+            return false;
+        }
+        if !self.include_fullscreen && window.fullscreen {
+            return false;
+        }
+        if !self.excluded_apps.is_empty() {
+            let name_lower = window.app_name.trim().to_ascii_lowercase();
+            let id_lower = window.app_id.as_deref().map(|s| s.trim().to_ascii_lowercase());
+            let excluded = self.excluded_apps.iter().any(|pattern| {
+                let pat = pattern.trim().to_ascii_lowercase();
+                !pat.is_empty()
+                    && ((!name_lower.is_empty() && name_lower == pat)
+                        || id_lower
+                            .as_deref()
+                            .is_some_and(|id| !id.is_empty() && id == pat))
+            });
+            if excluded {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// Pure state machine for the hold-and-cycle MRU window switcher.
 #[derive(Debug, Clone, Default)]
 pub struct SwitcherSession {
     active: bool,
+    /// Full frozen candidate order captured on `begin` (never grouped by app).
+    all_items: Vec<String>,
+    /// Filtered view of `all_items` matching the transient `filter_query`.
     items: Vec<String>,
     selected_index: usize,
+    intended_target_id: Option<String>,
+    selection_lost: bool,
+    filter_query: String,
 }
 
 impl SwitcherSession {
@@ -120,8 +186,12 @@ impl SwitcherSession {
         self.active
     }
 
+    pub fn filter_query(&self) -> &str {
+        &self.filter_query
+    }
+
     pub fn selected_id(&self) -> Option<&str> {
-        if !self.active {
+        if !self.active || self.selection_lost {
             return None;
         }
         self.items.get(self.selected_index).map(String::as_str)
@@ -147,7 +217,9 @@ impl SwitcherSession {
                 items: Vec::new(),
             };
         }
-        self.items = ordered_windows.iter().map(|w| w.id.clone()).collect();
+        self.filter_query.clear();
+        self.all_items = ordered_windows.iter().map(|w| w.id.clone()).collect();
+        self.items = self.all_items.clone();
         self.active = true;
         let len = self.items.len();
         if len == 1 {
@@ -160,6 +232,8 @@ impl SwitcherSession {
                 .unwrap_or(true);
             self.selected_index = if first_is_active { 1 } else { 0 };
         }
+        self.selection_lost = false;
+        self.intended_target_id = self.items.get(self.selected_index).cloned();
         self.build_view(ordered_windows)
     }
 
@@ -170,9 +244,8 @@ impl SwitcherSession {
         }
         self.prune_with_slice(ordered_windows);
         if self.items.is_empty() {
-            self.reset();
             return SwitcherView {
-                active: false,
+                active: self.active && !self.all_items.is_empty(),
                 selected_index: 0,
                 selected_id: None,
                 items: Vec::new(),
@@ -184,7 +257,111 @@ impl SwitcherSession {
         } else {
             (self.selected_index + 1) % len
         };
+        self.selection_lost = false;
+        self.intended_target_id = self.items.get(self.selected_index).cloned();
         self.build_view(ordered_windows)
+    }
+
+    /// Select a specific candidate by stable window ID.
+    pub fn select(&mut self, ordered_windows: &[&WindowInfo], window_id: &str) -> SwitcherView {
+        if !self.active {
+            return SwitcherView {
+                active: false,
+                selected_index: 0,
+                selected_id: None,
+                items: Vec::new(),
+            };
+        }
+        self.prune_with_slice(ordered_windows);
+        let id = window_id.trim();
+        if let Some(idx) = self.items.iter().position(|existing| existing == id) {
+            self.selected_index = idx;
+            self.selection_lost = false;
+            self.intended_target_id = Some(id.to_string());
+        }
+        self.build_view(ordered_windows)
+    }
+
+    /// Navigate spatially across a grid/strip/list layout with `columns` items per row.
+    pub fn navigate(
+        &mut self,
+        ordered_windows: &[&WindowInfo],
+        direction: SwitcherNavDirection,
+        columns: usize,
+    ) -> SwitcherView {
+        if !self.active {
+            return SwitcherView {
+                active: false,
+                selected_index: 0,
+                selected_id: None,
+                items: Vec::new(),
+            };
+        }
+        self.prune_with_slice(ordered_windows);
+        let len = self.items.len();
+        if len == 0 {
+            return SwitcherView {
+                active: self.active && !self.all_items.is_empty(),
+                selected_index: 0,
+                selected_id: None,
+                items: Vec::new(),
+            };
+        }
+        let cols = columns.max(1).min(len);
+        let cur = self.selected_index.min(len - 1);
+        self.selected_index = match direction {
+            SwitcherNavDirection::Left => (cur + len - 1) % len,
+            SwitcherNavDirection::Right => (cur + 1) % len,
+            SwitcherNavDirection::Up => {
+                if cur >= cols {
+                    cur - cols
+                } else {
+                    let col = cur % cols;
+                    let last_row_start = ((len - 1) / cols) * cols;
+                    let candidate = last_row_start + col;
+                    if candidate < len {
+                        candidate
+                    } else if last_row_start >= cols {
+                        (last_row_start - cols) + col
+                    } else {
+                        len - 1
+                    }
+                }
+            }
+            SwitcherNavDirection::Down => {
+                if cur + cols < len {
+                    cur + cols
+                } else {
+                    cur % cols
+                }
+            }
+        };
+        self.selection_lost = false;
+        self.intended_target_id = self.items.get(self.selected_index).cloned();
+        self.build_view(ordered_windows)
+    }
+
+    /// Apply a transient in-memory filter query (matches title, app name, app ID,
+    /// or display name) while keeping the full candidate list intact and preserving
+    /// deterministic MRU ordering.
+    pub fn apply_filter(&mut self, ordered_windows: &[&WindowInfo], query: &str) -> SwitcherView {
+        if !self.active {
+            return SwitcherView {
+                active: false,
+                selected_index: 0,
+                selected_id: None,
+                items: Vec::new(),
+            };
+        }
+        self.filter_query = query.trim().to_string();
+        self.prune_with_slice(ordered_windows);
+        self.selection_lost = false;
+        self.intended_target_id = self.items.get(self.selected_index).cloned();
+        self.build_view(ordered_windows)
+    }
+
+    pub fn is_visible_candidate(&self, window_id: &str) -> bool {
+        self.active && self.items.iter().any(|id| id == window_id)
     }
 
     /// Refresh an open switcher against a newer snapshot without losing selection.
@@ -197,8 +374,12 @@ impl SwitcherSession {
                 items: Vec::new(),
             };
         }
+        let prev_selected = self
+            .intended_target_id
+            .clone()
+            .or_else(|| self.items.get(self.selected_index).cloned());
         self.prune_with_slice(ordered_windows);
-        if self.items.is_empty() {
+        if self.all_items.is_empty() {
             self.reset();
             return SwitcherView {
                 active: false,
@@ -207,22 +388,51 @@ impl SwitcherSession {
                 items: Vec::new(),
             };
         }
+        if let Some(prev) = prev_selected {
+            if !self.items.iter().any(|id| id == &prev) {
+                self.selection_lost = true;
+                self.intended_target_id = Some(prev);
+            } else {
+                self.selection_lost = false;
+                self.intended_target_id = Some(prev);
+            }
+        }
         self.build_view(ordered_windows)
     }
 
     /// Activate the currently selected window when the modifier key is released,
-    /// validating against `live_snapshot` so stale or self windows are rejected.
+    /// validating against both the current visible filtered candidates and
+    /// `live_snapshot` so stale, invisible, or self windows are rejected.
     pub fn release(&mut self, live_snapshot: &WindowSnapshot) -> SwitcherDecision {
         if !self.active {
             return SwitcherDecision::Cancelled;
         }
-        let selected = self.items.get(self.selected_index).cloned();
+        let lost = self.selection_lost;
+        let visible_selected = self.items.get(self.selected_index).cloned();
+        let selected = self
+            .intended_target_id
+            .clone()
+            .or_else(|| visible_selected.clone());
+        let is_visible = selected
+            .as_deref()
+            .is_some_and(|id| self.items.iter().any(|item| item == id));
+        let matches_displayed = selected.is_some() && selected == visible_selected;
         self.reset();
+        if lost {
+            return SwitcherDecision::Unavailable {
+                reason: "The selected window was closed or is no longer available.".to_string(),
+            };
+        }
         let Some(id) = selected else {
             return SwitcherDecision::Unavailable {
                 reason: "No window was selected.".to_string(),
             };
         };
+        if !is_visible || !matches_displayed {
+            return SwitcherDecision::Unavailable {
+                reason: "The selected window is no longer visible in the switcher.".to_string(),
+            };
+        }
         match live_snapshot.find_target(&id) {
             Ok(target) => SwitcherDecision::Activate {
                 window_id: target.id.clone(),
@@ -239,19 +449,70 @@ impl SwitcherSession {
 
     fn reset(&mut self) {
         self.active = false;
+        self.all_items.clear();
         self.items.clear();
         self.selected_index = 0;
+        self.intended_target_id = None;
+        self.selection_lost = false;
+        self.filter_query.clear();
+    }
+
+    fn matches_filter(query_lower: &str, window: &WindowInfo) -> bool {
+        if query_lower.is_empty() {
+            return true;
+        }
+        window
+            .title
+            .to_ascii_lowercase()
+            .contains(query_lower)
+            || window
+                .app_name
+                .to_ascii_lowercase()
+                .contains(query_lower)
+            || window
+                .app_id
+                .as_deref()
+                .is_some_and(|id| id.to_ascii_lowercase().contains(query_lower))
+            || window
+                .display_name
+                .as_deref()
+                .is_some_and(|d| d.to_ascii_lowercase().contains(query_lower))
+            || window
+                .monitor_id
+                .to_ascii_lowercase()
+                .contains(query_lower)
     }
 
     fn prune_with_slice(&mut self, ordered_windows: &[&WindowInfo]) {
         let live: HashSet<&str> = ordered_windows.iter().map(|w| w.id.as_str()).collect();
         let old_selected = self.items.get(self.selected_index).cloned();
-        self.items.retain(|id| live.contains(id.as_str()));
+
+        // Keep frozen order for surviving windows; append newly opened windows at the end.
+        self.all_items.retain(|id| live.contains(id.as_str()));
         for w in ordered_windows {
-            if !self.items.iter().any(|existing| existing == &w.id) {
-                self.items.push(w.id.clone());
+            if !self.all_items.iter().any(|existing| existing == &w.id) {
+                self.all_items.push(w.id.clone());
             }
         }
+
+        let query_lower = self.filter_query.to_ascii_lowercase();
+        if query_lower.is_empty() {
+            self.items = self.all_items.clone();
+        } else {
+            self.items = self
+                .all_items
+                .iter()
+                .filter(|id| {
+                    ordered_windows
+                        .iter()
+                        .copied()
+                        .find(|w| w.id == **id)
+                        .is_some_and(|w| Self::matches_filter(&query_lower, w))
+                })
+                .cloned()
+                .collect();
+        }
+
         if self.items.is_empty() {
             self.selected_index = 0;
             return;
@@ -277,9 +538,13 @@ impl SwitcherSession {
         } else {
             self.selected_index.min(items.len() - 1)
         };
-        let selected_id = items.get(selected_index).map(|w| w.id.clone());
+        let selected_id = if self.selection_lost {
+            None
+        } else {
+            items.get(selected_index).map(|w| w.id.clone())
+        };
         SwitcherView {
-            active: self.active && !items.is_empty(),
+            active: self.active && !self.all_items.is_empty(),
             selected_index,
             selected_id,
             items,
@@ -315,6 +580,13 @@ mod tests {
             closable: true,
             minimizable: true,
             is_self,
+            app_id: None,
+            workspace_ids: Vec::new(),
+            on_all_workspaces: false,
+            hidden: false,
+            fullscreen: false,
+            window_kind: None,
+            display_name: None,
         }
     }
 
@@ -333,6 +605,8 @@ mod tests {
             self_pid: Some(99),
             self_window_ids: vec!["self2".to_string()],
             physical_coordinates: false,
+            active_workspace_ids: Vec::new(),
+            active_monitor_id: None,
         };
         let mut tracker = MruTracker::default();
         tracker.sync_snapshot(&snap);
@@ -365,6 +639,8 @@ mod tests {
             self_pid: Some(99),
             self_window_ids: vec![],
             physical_coordinates: false,
+            active_workspace_ids: Vec::new(),
+            active_monitor_id: None,
         };
         let mut tracker = MruTracker::default();
         tracker.sync_snapshot(&snap);
@@ -415,6 +691,8 @@ mod tests {
             self_pid: Some(99),
             self_window_ids: vec![],
             physical_coordinates: false,
+            active_workspace_ids: Vec::new(),
+            active_monitor_id: None,
         };
         let mut tracker = MruTracker::default();
         tracker.sync_snapshot(&snap1);
@@ -431,9 +709,122 @@ mod tests {
             self_pid: Some(99),
             self_window_ids: vec![],
             physical_coordinates: false,
+            active_workspace_ids: Vec::new(),
+            active_monitor_id: None,
         };
         let decision = sw.release(&snap2);
         assert!(matches!(decision, SwitcherDecision::Unavailable { .. }));
         assert!(!sw.is_active());
+    }
+
+    #[test]
+    fn switcher_select_navigate_filter_and_frozen_order() {
+        let mut w1 = make_win("v1", "VS Code", "repo-a", 10, true, false);
+        w1.display_name = Some("Built-in".to_string());
+        let mut w2 = make_win("v2", "VS Code", "repo-b", 10, false, false);
+        w2.display_name = Some("DELL".to_string());
+        let w3 = make_win("b1", "Safari", "Docs", 20, false, false);
+        let w4 = make_win("t1", "Terminal", "zsh", 30, false, false);
+        let snap = WindowSnapshot {
+            windows: vec![w1, w2, w3, w4],
+            monitors: vec![],
+            active_window_id: Some("v1".to_string()),
+            self_pid: Some(99),
+            self_window_ids: vec![],
+            physical_coordinates: false,
+            active_workspace_ids: Vec::new(),
+            active_monitor_id: None,
+        };
+        let mut tracker = MruTracker::default();
+        tracker.sync_snapshot(&snap);
+        let ordered = tracker.ordered_windows(&snap, true);
+        let mut sw = SwitcherSession::default();
+
+        // All 4 windows appear individually (two VS Code windows NOT grouped).
+        let v = sw.begin(&ordered, Some("v1"), false);
+        assert_eq!(v.items.len(), 4);
+        assert_eq!(v.selected_id.as_deref(), Some("v2"));
+
+        // Spatial grid nav (2x2): index 1 (v2) -> down -> index 3 (t1) -> left -> index 2 (b1).
+        let down = sw.navigate(&ordered, SwitcherNavDirection::Down, 2);
+        assert_eq!(down.selected_id.as_deref(), Some("t1"));
+        let left = sw.navigate(&ordered, SwitcherNavDirection::Left, 2);
+        assert_eq!(left.selected_id.as_deref(), Some("b1"));
+
+        // Direct select by ID.
+        let sel = sw.select(&ordered, "v1");
+        assert_eq!(sel.selected_id.as_deref(), Some("v1"));
+
+        // Filter keeps full list intact; clearing restores all 4.
+        let filtered = sw.apply_filter(&ordered, "DELL");
+        assert_eq!(filtered.items.len(), 1);
+        assert_eq!(filtered.selected_id.as_deref(), Some("v2"));
+        let restored = sw.apply_filter(&ordered, "");
+        assert_eq!(restored.items.len(), 4);
+
+        // Frozen order preserved across sync even when MRU changes underneath.
+        tracker.observe_focus("t1");
+        let reordered = tracker.ordered_windows(&snap, true);
+        let synced = sw.sync(&reordered);
+        let synced_ids: Vec<&str> = synced.items.iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(synced_ids, vec!["v1", "v2", "b1", "t1"]);
+        assert_eq!(synced.selected_id.as_deref(), Some("v2"));
+    }
+
+    #[test]
+    fn filter_updates_intended_target_and_blocks_invisible_release() {
+        let snap = WindowSnapshot {
+            windows: vec![
+                make_win("A", "AppA", "Alpha", 1, true, false),
+                make_win("B", "AppB", "Beta", 2, false, false),
+                make_win("C", "AppC", "Gamma", 3, false, false),
+            ],
+            monitors: vec![],
+            active_window_id: Some("A".to_string()),
+            self_pid: Some(99),
+            self_window_ids: vec![],
+            physical_coordinates: false,
+            active_workspace_ids: Vec::new(),
+            active_monitor_id: None,
+        };
+        let mut tracker = MruTracker::default();
+        tracker.sync_snapshot(&snap);
+        let ordered = tracker.ordered_windows(&snap, true);
+
+        // (a) begin [A,B,C] selecting B -> filter to C -> release activates C.
+        let mut sw = SwitcherSession::default();
+        assert_eq!(sw.begin(&ordered, Some("A"), false).selected_id.as_deref(), Some("B"));
+        let filt_c = sw.apply_filter(&ordered, "Gamma");
+        assert_eq!(filt_c.items.len(), 1);
+        assert_eq!(filt_c.selected_id.as_deref(), Some("C"));
+        assert_eq!(
+            sw.release(&snap),
+            SwitcherDecision::Activate {
+                window_id: "C".to_string()
+            }
+        );
+
+        // (b) filter to empty -> release does NOT activate B.
+        let mut sw = SwitcherSession::default();
+        assert_eq!(sw.begin(&ordered, Some("A"), false).selected_id.as_deref(), Some("B"));
+        let filt_empty = sw.apply_filter(&ordered, "does-not-exist-xyz");
+        assert!(filt_empty.items.is_empty());
+        assert_eq!(filt_empty.selected_id, None);
+        match sw.release(&snap) {
+            SwitcherDecision::Unavailable { .. } => {}
+            other => panic!("Expected Unavailable on empty filter release, got {other:?}"),
+        }
+
+        // (c) clear filter -> selection & release work cleanly.
+        let mut sw = SwitcherSession::default();
+        assert_eq!(sw.begin(&ordered, Some("A"), false).selected_id.as_deref(), Some("B"));
+        assert!(sw.apply_filter(&ordered, "does-not-exist-xyz").items.is_empty());
+        let cleared = sw.apply_filter(&ordered, "");
+        assert_eq!(cleared.items.len(), 3);
+        let target = cleared.selected_id.clone().expect("selection restored after clearing filter");
+        assert_eq!(
+            sw.release(&snap),
+            SwitcherDecision::Activate { window_id: target }
+        );
     }
 }

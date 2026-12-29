@@ -3741,6 +3741,13 @@ fn open_window_mgmt_settings(st: &Rc<RefCell<Launcher>>) {
     let minimized_check =
         gtk4::CheckButton::with_label("Include minimized windows in MRU switcher");
     minimized_check.set_active(settings.include_minimized_in_switcher);
+    let is_gnome_wayland = caps
+        .as_ref()
+        .is_some_and(|c| c.platform == "linux_wayland_gnome");
+    let alt_tab_takeover_check =
+        gtk4::CheckButton::with_label("Alt+Tab takeover (GNOME Wayland, reversible)");
+    alt_tab_takeover_check.set_active(is_gnome_wayland && settings.advanced_switcher.opt_in_alt_tab_linux);
+    alt_tab_takeover_check.set_sensitive(is_gnome_wayland);
     let cap_text = caps
         .as_ref()
         .map(|c| format!("{} — {}\n{}", c.backend, c.summary, c.setup_guidance))
@@ -3819,6 +3826,7 @@ fn open_window_mgmt_settings(st: &Rc<RefCell<Launcher>>) {
 
     content.append(&enabled_check);
     content.append(&minimized_check);
+    content.append(&alt_tab_takeover_check);
     content.append(&cap_label);
     content.append(&scroll);
     content.append(&reset_btn);
@@ -3837,25 +3845,47 @@ fn open_window_mgmt_settings(st: &Rc<RefCell<Launcher>>) {
         for (action, entry) in &entries {
             shortcuts.insert(action.clone(), entry.text().trim().to_string());
         }
+        let mut advanced_switcher = settings.advanced_switcher.clone();
+        advanced_switcher.opt_in_alt_tab_linux = alt_tab_takeover_check.is_active();
         let next = WmSettings {
             enabled: enabled_check.is_active(),
             shortcuts,
             include_minimized_in_switcher: minimized_check.is_active(),
+            advanced_switcher,
         };
         let occupied = collect_system_occupied();
         let save_outcome = {
             let mut l = st_save.borrow_mut();
-            l.wm.settings_set(&next).and_then(|saved| {
-                let planned = l
-                    .wm
-                    .plan_shortcuts(launcher_binding.as_deref(), &occupied)?;
-                l.wm_enabled = saved.enabled;
-                refresh_wm_snapshot(&mut l);
-                Ok((saved, planned))
-            })
+            l.wm.settings_set_with_diagnostic(&next)
+                .and_then(|(saved, gnome_sync_error)| {
+                    if !saved.enabled {
+                        let _ = l.wm.gnome_cancel_switcher();
+                    }
+                    let mut planned = l
+                        .wm
+                        .plan_shortcuts(launcher_binding.as_deref(), &occupied)?;
+                    if saved.enabled
+                        && saved.advanced_switcher.opt_in_alt_tab_linux
+                        && is_gnome_wayland
+                        && gnome_sync_error.is_none()
+                    {
+                        // Avoid registering duplicate GTK custom keybindings for Alt+Tab chords
+                        // owned by the GNOME Shell extension once native takeover is confirmed.
+                        planned.retain(|p| {
+                            let lower = p.gsettings.to_ascii_lowercase();
+                            let is_alt_tab = (lower == "<alt>tab")
+                                || (lower == "<alt><shift>tab")
+                                || (lower == "<alt>iso_left_tab");
+                            !is_alt_tab
+                        });
+                    }
+                    l.wm_enabled = saved.enabled;
+                    refresh_wm_snapshot(&mut l);
+                    Ok((saved, planned, gnome_sync_error))
+                })
         };
         match save_outcome {
-            Ok((saved, planned)) => {
+            Ok((saved, planned, gnome_sync_error)) => {
                 let runner = ProcessGSettings::new();
                 let sync_err =
                     sync_gnome_wm_shortcuts(&runner, &executable.command, saved.enabled, &planned)
@@ -3863,6 +3893,9 @@ fn open_window_mgmt_settings(st: &Rc<RefCell<Launcher>>) {
                 let conflicts = planned.iter().filter(|p| p.status == "conflict").count();
                 if let Some(err) = sync_err {
                     msg_save.set_text(&format!("Saved settings, but GNOME shortcut update failed: {err}"));
+                    msg_save.set_visible(true);
+                } else if let Some(err) = gnome_sync_error {
+                    msg_save.set_text(&format!("Saved settings, but GNOME Alt+Tab takeover sync failed: {err}"));
                     msg_save.set_visible(true);
                 } else if conflicts > 0 {
                     msg_save.set_text(&format!(
@@ -3894,19 +3927,58 @@ fn render_switcher_view(container: &gtk4::Box, view: &Result<window_mgmt::WmSwit
     }
     match view {
         Ok(v) if v.active && !v.items.is_empty() => {
-            for (idx, item) in v.items.iter().take(8).enumerate() {
-                let text = if item.app_name.trim().is_empty() {
+            // Window a rolling slice around the selected item so >8 windows
+            // never cause the selected card to disappear off screen.
+            let max_visible = 12usize;
+            let total = v.items.len();
+            let start = if total <= max_visible {
+                0
+            } else {
+                v.selected_index
+                    .saturating_sub(max_visible / 2)
+                    .min(total - max_visible)
+            };
+            let end = (start + max_visible).min(total);
+            for (idx, item) in v.items[start..end].iter().enumerate() {
+                let real_idx = start + idx;
+                let mut meta_parts: Vec<String> = Vec::new();
+                if !item.app_name.trim().is_empty() {
+                    meta_parts.push(item.app_name.trim().to_string());
+                }
+                if let Some(dn) = item.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    meta_parts.push(dn.to_string());
+                }
+                if item.minimized {
+                    meta_parts.push("minimized".to_string());
+                }
+                if item.hidden {
+                    meta_parts.push("hidden".to_string());
+                }
+                if item.fullscreen {
+                    meta_parts.push("fullscreen".to_string());
+                }
+                let text = if meta_parts.is_empty() {
                     item.display_title().to_string()
                 } else {
-                    format!("{} — {}", item.display_title(), item.app_name)
+                    format!("{} — {}", item.display_title(), meta_parts.join(" · "))
                 };
                 let row = gtk4::Label::new(Some(&text));
                 row.set_xalign(0.0);
                 row.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                if idx == v.selected_index {
+                if real_idx == v.selected_index {
                     row.add_css_class("keyriven-footer-action");
                 }
                 container.append(&row);
+            }
+            if total > max_visible {
+                let counter = gtk4::Label::new(Some(&format!(
+                    "Showing {}-{} of {} windows",
+                    start + 1,
+                    end,
+                    total
+                )));
+                counter.set_xalign(0.0);
+                container.append(&counter);
             }
         }
         Ok(_) => {
@@ -3924,6 +3996,15 @@ fn render_switcher_view(container: &gtk4::Box, view: &Result<window_mgmt::WmSwit
 }
 
 fn run_wm_switcher_app(program: String, initial_reverse: bool) -> ExitCode {
+    let self_pid = std::process::id();
+    // Prefer the native GNOME Shell v2 switcher when available so Clutter.Clone
+    // live previews and compositor-level Alt+Tab release work natively.
+    {
+        let mut probe = WmClient::new();
+        if probe.gnome_begin_switcher(initial_reverse, self_pid) == Ok(true) {
+            return ExitCode::SUCCESS;
+        }
+    }
     let app = gtk4::Application::new(
         Some("io.github.prakhar-1005.keyriven.switcher"),
         gio::ApplicationFlags::NON_UNIQUE,

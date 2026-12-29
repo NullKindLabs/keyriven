@@ -173,6 +173,89 @@ impl FrameExtents {
     }
 }
 
+/// Sticky / "on all desktops" value defined by EWMH `_NET_WM_DESKTOP`.
+pub const NET_WM_DESKTOP_STICKY: u32 = 0xFFFF_FFFF;
+
+/// Parse `_NET_WM_DESKTOP` values into `(workspace_ids, on_all_workspaces)`.
+pub fn parse_net_wm_desktop(values: &[u32]) -> (Vec<String>, bool) {
+    let Some(&desktop) = values.first() else {
+        return (Vec::new(), false);
+    };
+    if desktop == NET_WM_DESKTOP_STICKY {
+        (Vec::new(), true)
+    } else {
+        (vec![desktop.to_string()], false)
+    }
+}
+
+/// Parse `_NET_CURRENT_DESKTOP` into active workspace IDs.
+pub fn parse_net_current_desktop(values: &[u32]) -> Vec<String> {
+    match values.first() {
+        Some(&desktop) if desktop != NET_WM_DESKTOP_STICKY => vec![desktop.to_string()],
+        _ => Vec::new(),
+    }
+}
+
+/// Decoded RGBA icon extracted from `_NET_WM_ICON`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedIcon {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Decode the best-matching icon from EWMH `_NET_WM_ICON` ARGB32 cardinals.
+///
+/// Format: repeated `[width, height, pixel_0, ..., pixel_(w*h - 1)]` entries
+/// where each pixel is packed `0xAARRGGBB`. Strictly validates lengths and
+/// guards against integer overflow and oversized buffers (>512x512).
+pub fn parse_net_wm_icon(data: &[u32], preferred_size: u32) -> Option<DecodedIcon> {
+    const MAX_DIM: u32 = 512;
+    let mut offset = 0usize;
+    let mut best: Option<(u32, u32, usize, u32)> = None;
+
+    while offset + 2 <= data.len() {
+        let width = data[offset];
+        let height = data[offset + 1];
+        if width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM {
+            return None;
+        }
+        let pixel_count = width.checked_mul(height)? as usize;
+        let pixels_start = offset.checked_add(2)?;
+        let pixels_end = pixels_start.checked_add(pixel_count)?;
+        if pixels_end > data.len() {
+            return None;
+        }
+        let dim = width.max(height);
+        let distance = dim.abs_diff(preferred_size);
+        let replace = match best {
+            None => true,
+            Some((_, _, _, best_dist)) => distance < best_dist,
+        };
+        if replace {
+            best = Some((width, height, pixels_start, distance));
+        }
+        offset = pixels_end;
+    }
+
+    let (width, height, pixels_start, _) = best?;
+    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    let pixels = data.get(pixels_start..pixels_start.checked_add(pixel_count)?)?;
+    let mut rgba = Vec::with_capacity(pixel_count.checked_mul(4)?);
+    for &argb in pixels {
+        let a = ((argb >> 24) & 0xFF) as u8;
+        let r = ((argb >> 16) & 0xFF) as u8;
+        let g = ((argb >> 8) & 0xFF) as u8;
+        let b = (argb & 0xFF) as u8;
+        rgba.extend_from_slice(&[r, g, b, a]);
+    }
+    Some(DecodedIcon {
+        width,
+        height,
+        rgba,
+    })
+}
+
 /// Extract a friendly application name from X11 `WM_CLASS` bytes
 /// (`instance\0class\0`). Prefers the second (class) string.
 pub fn parse_wm_class(bytes: &[u8]) -> String {
@@ -337,5 +420,40 @@ DP-2 disconnected (normal left inverted right x axis y axis)
             parse_gdbus_string(r#"('{"windows":[{"title":"It\'s ok"}]}',)"#),
             Some(r#"{"windows":[{"title":"It's ok"}]}"#.to_string())
         );
+    }
+
+    #[test]
+    fn parses_desktops_and_sticky_flag() {
+        assert_eq!(parse_net_wm_desktop(&[]), (Vec::new(), false));
+        assert_eq!(parse_net_wm_desktop(&[2]), (vec!["2".to_string()], false));
+        assert_eq!(
+            parse_net_wm_desktop(&[NET_WM_DESKTOP_STICKY]),
+            (Vec::new(), true)
+        );
+        assert_eq!(parse_net_current_desktop(&[1]), vec!["1".to_string()]);
+        assert!(parse_net_current_desktop(&[NET_WM_DESKTOP_STICKY]).is_empty());
+    }
+
+    #[test]
+    fn parses_net_wm_icon_and_rejects_malformed_buffers() {
+        // 1x1 red opaque + 2x2 blue semi-transparent; prefer 2px.
+        let data = vec![
+            1, 1, 0xFFFF_0000,
+            2, 2, 0x8000_00FF, 0x8000_00FF, 0x8000_00FF, 0x8000_00FF,
+        ];
+        let icon = parse_net_wm_icon(&data, 2).unwrap();
+        assert_eq!((icon.width, icon.height), (2, 2));
+        assert_eq!(&icon.rgba[0..4], &[0x00, 0x00, 0xFF, 0x80]);
+
+        let small = parse_net_wm_icon(&data, 1).unwrap();
+        assert_eq!((small.width, small.height), (1, 1));
+        assert_eq!(small.rgba, vec![0xFF, 0x00, 0x00, 0xFF]);
+
+        // Truncated buffer must return None safely.
+        assert!(parse_net_wm_icon(&[2, 2, 0xFFFF_0000], 2).is_none());
+        // Zero dimensions rejected.
+        assert!(parse_net_wm_icon(&[0, 4], 4).is_none());
+        // Oversized dimensions rejected (prevents huge allocation / overflow).
+        assert!(parse_net_wm_icon(&[u32::MAX, u32::MAX], 32).is_none());
     }
 }

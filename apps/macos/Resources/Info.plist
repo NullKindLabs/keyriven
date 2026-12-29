@@ -36,5 +36,7 @@
     <string>NSApplication</string>
     <key>NSHumanReadableCopyright</key>
     <string>Copyright © 2026 Prakhar Pandey</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Keyriven optionally captures local, memory-only preview thumbnails for open windows in the window switcher. Thumbnails are never saved to disk or sent over the network.</string>
 </dict>
 </plist>

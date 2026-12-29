@@ -796,7 +796,19 @@ pub unsafe extern "C" fn keyriven_core_wm_capabilities(
                     .get("accessibilityGranted")
                     .and_then(|b| b.as_bool())
                     .unwrap_or(false);
-                crate::windows::capabilities::macos(granted)
+                let screen_recording = v
+                    .get("screenRecordingGranted")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
+                let screen_capture_api_available = v
+                    .get("screenCaptureApiAvailable")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(true);
+                crate::windows::capabilities::macos_with_options(
+                    granted,
+                    screen_recording,
+                    screen_capture_api_available,
+                )
             }
             crate::windows::shortcuts::PlatformKind::Windows => {
                 crate::windows::capabilities::windows()
@@ -976,6 +988,41 @@ pub unsafe extern "C" fn keyriven_core_wm_switcher(
                 Ok(serde_json::json!({"ok": true, "view": session.wm_mut().switcher_step(reverse)}))
             }
             "sync" => Ok(serde_json::json!({"ok": true, "view": session.wm_mut().switcher_sync()})),
+            "select" => {
+                let window_id = v.get("windowId").and_then(|s| s.as_str()).unwrap_or("");
+                Ok(
+                    serde_json::json!({"ok": true, "view": session.wm_mut().switcher_select(window_id)}),
+                )
+            }
+            "navigate" => {
+                let dir_raw = v.get("direction").and_then(|s| s.as_str()).unwrap_or("");
+                let direction = crate::windows::mru::SwitcherNavDirection::parse(dir_raw)
+                    .ok_or_else(|| format!("Unknown navigation direction '{dir_raw}'."))?;
+                let columns = v.get("columns").and_then(|n| n.as_u64()).unwrap_or(1) as usize;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "view": session.wm_mut().switcher_navigate(direction, columns)
+                }))
+            }
+            "filter" => {
+                let query = v.get("query").and_then(|s| s.as_str()).unwrap_or("");
+                Ok(
+                    serde_json::json!({"ok": true, "view": session.wm_mut().switcher_filter(query)}),
+                )
+            }
+            "action" => {
+                let action_raw = v.get("action").and_then(|s| s.as_str()).unwrap_or("");
+                let action = crate::windows::model::WindowAction::parse(action_raw)
+                    .ok_or_else(|| format!("Unknown switcher action '{action_raw}'."))?;
+                let window_id = v.get("windowId").and_then(|s| s.as_str());
+                let plan = session.wm_mut().switcher_action(action, window_id)?;
+                Ok(serde_json::json!({"ok": true, "plan": plan}))
+            }
+            "observe_focus" => {
+                let window_id = v.get("windowId").and_then(|s| s.as_str()).unwrap_or("");
+                session.wm_mut().observe_focus(window_id);
+                Ok(serde_json::json!({"ok": true}))
+            }
             "release" => {
                 Ok(serde_json::json!({"ok": true, "decision": session.wm_mut().switcher_release()}))
             }
@@ -1482,6 +1529,95 @@ mod tests {
             std::fs::read_to_string(usage.with_file_name("window-management.json")).unwrap();
         assert!(!wm_disk.contains("Private Tab Title"));
         assert!(!wm_disk.contains("Safari"));
+
+        unsafe { keyriven_core_free(core) };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wm_ffi_screen_recording_capability_and_navigation_edge_cases() {
+        let dir = std::env::temp_dir().join(format!(
+            "keyriven-ffi-nav-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let usage = dir.join("usage.json");
+        let core = unsafe { keyriven_core_new(c(usage.to_str().unwrap()).as_ptr()) };
+        assert!(!core.is_null());
+
+        let caps_req = c(r#"{"platform":"macos","accessibilityGranted":true,"screenRecordingGranted":true}"#);
+        let caps_res = owned_value(unsafe { keyriven_core_wm_capabilities(core, caps_req.as_ptr()) });
+        let ops = caps_res["capabilities"]["operations"].as_array().unwrap();
+        let thumb_op = ops.iter().find(|o| o["op"] == "thumbnails").unwrap();
+        assert_eq!(thumb_op["status"], "supported");
+
+        // 5 windows in a 3-column grid (incomplete final row: [w1, w2, w3], [w4, w5]).
+        let snap = c(&json!({
+            "windows": [
+                {"id": "w1", "pid": 1, "appName": "App1", "title": "One", "monitorId": "m1", "active": true},
+                {"id": "w2", "pid": 2, "appName": "App2", "title": "Two", "monitorId": "m1"},
+                {"id": "w3", "pid": 3, "appName": "App3", "title": "Three", "monitorId": "m1"},
+                {"id": "w4", "pid": 4, "appName": "App4", "title": "Four", "monitorId": "m1"},
+                {"id": "w5", "pid": 5, "appName": "App5", "title": "Five", "monitorId": "m1"}
+            ],
+            "monitors": [{"id": "m1", "name": "Main", "frame": {"x":0,"y":0,"width":1440,"height":900}, "workArea": {"x":0,"y":24,"width":1440,"height":876}, "scaleFactor": 2.0, "primary": true}],
+            "activeWindowId": "w1"
+        }).to_string());
+        let snap_res = owned_value(unsafe { keyriven_core_wm_set_snapshot(core, snap.as_ptr()) });
+        assert_eq!(snap_res["windowCount"], 5);
+
+        let begin = c(r#"{"op":"begin","reverse":false}"#);
+        let v0 = owned_value(unsafe { keyriven_core_wm_switcher(core, begin.as_ptr()) });
+        assert_eq!(v0["view"]["selectedId"], "w2");
+
+        // Down from w2 (row 0, col 1) -> w5 (row 1, col 1).
+        let down = c(r#"{"op":"navigate","direction":"down","columns":3}"#);
+        let v1 = owned_value(unsafe { keyriven_core_wm_switcher(core, down.as_ptr()) });
+        assert_eq!(v1["view"]["selectedId"], "w5");
+
+        // Wrap right from w5 -> w1.
+        let right = c(r#"{"op":"navigate","direction":"right","columns":3}"#);
+        let v2 = owned_value(unsafe { keyriven_core_wm_switcher(core, right.as_ptr()) });
+        assert_eq!(v2["view"]["selectedId"], "w1");
+
+        // Left from w1 wraps to w5.
+        let left = c(r#"{"op":"navigate","direction":"left","columns":3}"#);
+        let v3 = owned_value(unsafe { keyriven_core_wm_switcher(core, left.as_ptr()) });
+        assert_eq!(v3["view"]["selectedId"], "w5");
+
+        // Up from w3 (row 0, col 2) when last row has only 2 items stays in col 2 (w3).
+        let sel_w3 = c(r#"{"op":"select","windowId":"w3"}"#);
+        let _ = owned_value(unsafe { keyriven_core_wm_switcher(core, sel_w3.as_ptr()) });
+        let up = c(r#"{"op":"navigate","direction":"up","columns":3}"#);
+        let v4 = owned_value(unsafe { keyriven_core_wm_switcher(core, up.as_ptr()) });
+        assert_eq!(v4["view"]["selectedId"], "w3");
+
+        // Filtered-empty session returns no selection and refuses destructive close.
+        let filt = c(r#"{"op":"filter","query":"does-not-exist-xyz"}"#);
+        let vf = owned_value(unsafe { keyriven_core_wm_switcher(core, filt.as_ptr()) });
+        assert_eq!(vf["view"]["items"].as_array().unwrap().len(), 0);
+        assert!(vf["view"]["selectedId"].is_null());
+
+        let act = c(r#"{"op":"action","action":"close"}"#);
+        let act_res = owned_value(unsafe { keyriven_core_wm_switcher(core, act.as_ptr()) });
+        assert_eq!(act_res["ok"], false);
+
+        // Filter to empty and release -> Unavailable (must NOT activate previously selected w2).
+        let rel_empty = c(r#"{"op":"release"}"#);
+        let rel_res = owned_value(unsafe { keyriven_core_wm_switcher(core, rel_empty.as_ptr()) });
+        assert_eq!(rel_res["decision"]["status"], "unavailable");
+
+        // Begin selecting w2 -> filter to w5 -> release activates w5.
+        let _ = owned_value(unsafe { keyriven_core_wm_switcher(core, begin.as_ptr()) });
+        let filt_five = c(r#"{"op":"filter","query":"Five"}"#);
+        let vf5 = owned_value(unsafe { keyriven_core_wm_switcher(core, filt_five.as_ptr()) });
+        assert_eq!(vf5["view"]["selectedId"], "w5");
+        let rel5 = owned_value(unsafe { keyriven_core_wm_switcher(core, rel_empty.as_ptr()) });
+        assert_eq!(rel5["decision"]["status"], "activate");
+        assert_eq!(rel5["decision"]["windowId"], "w5");
 
         unsafe { keyriven_core_free(core) };
         let _ = std::fs::remove_dir_all(&dir);

@@ -51,6 +51,18 @@ pub struct WmWindow {
     pub maximized: bool,
     #[serde(default)]
     pub active: bool,
+    #[serde(default)]
+    pub app_id: Option<String>,
+    #[serde(default)]
+    pub workspace_ids: Vec<String>,
+    #[serde(default)]
+    pub on_all_workspaces: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub fullscreen: bool,
+    #[serde(default)]
+    pub display_name: Option<String>,
 }
 
 impl WmWindow {
@@ -90,6 +102,57 @@ pub struct WmCapabilityReport {
     pub operations: Vec<WmOperationCapability>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WmAdvancedSwitcherSettings {
+    #[serde(default = "default_layout")]
+    pub layout: String,
+    #[serde(default = "default_true")]
+    pub show_previews: bool,
+    #[serde(default = "default_true")]
+    pub show_display_badges: bool,
+    #[serde(default = "default_show_delay_ms")]
+    pub show_delay_ms: u32,
+    #[serde(default = "default_true")]
+    pub include_hidden: bool,
+    #[serde(default = "default_true")]
+    pub include_fullscreen: bool,
+    #[serde(default)]
+    pub excluded_apps: Vec<String>,
+    #[serde(default = "default_max_preview_cache_mb")]
+    pub max_preview_cache_mb: u32,
+    #[serde(default)]
+    pub opt_in_alt_tab_linux: bool,
+}
+
+fn default_layout() -> String {
+    "grid".to_string()
+}
+
+fn default_show_delay_ms() -> u32 {
+    80
+}
+
+fn default_max_preview_cache_mb() -> u32 {
+    64
+}
+
+impl Default for WmAdvancedSwitcherSettings {
+    fn default() -> Self {
+        Self {
+            layout: default_layout(),
+            show_previews: true,
+            show_display_badges: true,
+            show_delay_ms: default_show_delay_ms(),
+            include_hidden: true,
+            include_fullscreen: true,
+            excluded_apps: Vec::new(),
+            max_preview_cache_mb: default_max_preview_cache_mb(),
+            opt_in_alt_tab_linux: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WmSettings {
@@ -99,6 +162,8 @@ pub struct WmSettings {
     pub shortcuts: BTreeMap<String, String>,
     #[serde(default = "default_true")]
     pub include_minimized_in_switcher: bool,
+    #[serde(default)]
+    pub advanced_switcher: WmAdvancedSwitcherSettings,
 }
 
 fn default_true() -> bool {
@@ -249,12 +314,51 @@ impl WmClient {
     }
 
     pub fn settings_set(&mut self, settings: &WmSettings) -> Result<WmSettings, String> {
-        let resp = self.call(json!({"op": "settings_set", "settings": settings}))?;
+        let (saved, _gnome_sync_error) = self.settings_set_with_diagnostic(settings)?;
+        Ok(saved)
+    }
+
+    pub fn settings_set_with_diagnostic(
+        &mut self,
+        settings: &WmSettings,
+    ) -> Result<(WmSettings, Option<String>), String> {
+        let resp = self.call(json!({
+            "op": "settings_set",
+            "settings": settings,
+            "selfPid": std::process::id(),
+        }))?;
         if resp.get("ok").and_then(Value::as_bool) != Some(true) {
             return Err(resp_err(&resp, "Window settings could not be saved."));
         }
-        serde_json::from_value(resp["settings"].clone())
-            .map_err(|_| "Invalid saved window settings.".to_string())
+        let saved = serde_json::from_value(resp["settings"].clone())
+            .map_err(|_| "Invalid saved window settings.".to_string())?;
+        let gnome_sync_error = resp
+            .get("gnomeSyncError")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        Ok((saved, gnome_sync_error))
+    }
+
+    pub fn gnome_begin_switcher(
+        &mut self,
+        reverse: bool,
+        caller_pid: u32,
+    ) -> Result<bool, String> {
+        let resp = self.call(json!({
+            "op": "gnome_begin_switcher",
+            "reverse": reverse,
+            "callerPid": caller_pid,
+        }))?;
+        if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+            Ok(resp.get("started").and_then(Value::as_bool).unwrap_or(true))
+        } else {
+            Err(resp_err(&resp, "Native GNOME switcher unavailable."))
+        }
+    }
+
+    pub fn gnome_cancel_switcher(&mut self) -> Result<bool, String> {
+        let resp = self.call(json!({"op": "gnome_cancel_switcher"}))?;
+        Ok(resp.get("cancelled").and_then(Value::as_bool).unwrap_or(false))
     }
 
     pub fn plan_shortcuts(
@@ -325,6 +429,72 @@ impl WmClient {
         }
         serde_json::from_value(resp["view"].clone())
             .map_err(|_| "Invalid switcher view.".to_string())
+    }
+
+    pub fn observe_focus(&mut self, window_id: &str) -> Result<(), String> {
+        let resp = self.call(json!({"op": "observe_focus", "windowId": window_id}))?;
+        if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+            Ok(())
+        } else {
+            Err(resp_err(&resp, "Could not observe focus."))
+        }
+    }
+
+    pub fn switcher_sync(&mut self, self_pid: u32) -> Result<WmSwitcherView, String> {
+        let resp = self.call(json!({"op": "switcher_sync", "selfPid": self_pid}))?;
+        if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(resp_err(&resp, "Window switcher sync failed."));
+        }
+        serde_json::from_value(resp["view"].clone())
+            .map_err(|_| "Invalid switcher view.".to_string())
+    }
+
+    pub fn switcher_select(&mut self, window_id: &str) -> Result<WmSwitcherView, String> {
+        let resp = self.call(json!({"op": "switcher_select", "windowId": window_id}))?;
+        if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(resp_err(&resp, "Window switcher select failed."));
+        }
+        serde_json::from_value(resp["view"].clone())
+            .map_err(|_| "Invalid switcher view.".to_string())
+    }
+
+    pub fn switcher_navigate(
+        &mut self,
+        direction: &str,
+        columns: usize,
+    ) -> Result<WmSwitcherView, String> {
+        let resp = self.call(json!({
+            "op": "switcher_navigate",
+            "direction": direction,
+            "columns": columns,
+        }))?;
+        if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(resp_err(&resp, "Window switcher navigation failed."));
+        }
+        serde_json::from_value(resp["view"].clone())
+            .map_err(|_| "Invalid switcher view.".to_string())
+    }
+
+    pub fn switcher_filter(&mut self, query: &str) -> Result<WmSwitcherView, String> {
+        let resp = self.call(json!({"op": "switcher_filter", "query": query}))?;
+        if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(resp_err(&resp, "Window switcher filter failed."));
+        }
+        serde_json::from_value(resp["view"].clone())
+            .map_err(|_| "Invalid switcher view.".to_string())
+    }
+
+    pub fn switcher_action(&mut self, action: &str, window_id: Option<&str>) -> Result<(), String> {
+        let resp = self.call(json!({
+            "op": "switcher_action",
+            "action": action,
+            "windowId": window_id,
+        }))?;
+        if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+            Ok(())
+        } else {
+            Err(resp_err(&resp, "Window switcher action failed."))
+        }
     }
 
     pub fn switcher_release(&mut self, self_pid: u32) -> Result<WmSwitcherDecision, String> {
@@ -566,6 +736,12 @@ mod tests {
                 minimized: false,
                 maximized: false,
                 active: false,
+                app_id: None,
+                workspace_ids: Vec::new(),
+                on_all_workspaces: false,
+                hidden: false,
+                fullscreen: false,
+                display_name: None,
             },
             WmWindow {
                 id: "2".to_string(),
@@ -577,6 +753,12 @@ mod tests {
                 minimized: false,
                 maximized: false,
                 active: false,
+                app_id: None,
+                workspace_ids: Vec::new(),
+                on_all_workspaces: false,
+                hidden: false,
+                fullscreen: false,
+                display_name: None,
             },
         ];
         assert_eq!(filter_windows("", &windows, 6).len(), 2);

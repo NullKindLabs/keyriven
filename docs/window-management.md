@@ -10,12 +10,13 @@ explicitly opt in through Settings.
 
 ## Features
 
-- **Individual-window MRU switcher**:
-  - Defaults: `Option+Tab` (macOS) and `Ctrl+Alt+Tab` (Windows/Linux **where free**).
+- **Individual-window MRU preview switcher (AltTab-style)**:
+  - Defaults: `Option+Tab` (macOS) and `Ctrl+Alt+Tab` (Windows/Linux **where free**). `Cmd+Tab` on macOS stays untouched as the native app switcher.
   - Reverse cycle with `Shift` (`Option+Shift+Tab` / `Ctrl+Alt+Shift+Tab`).
-  - Release the held modifier to activate the selected window, or press `Esc` to
-    cancel. (On Wayland compositors, modifier release may not reach GTK while
-    another client owns focus; `Enter` also activates immediately.)
+  - **Never groups windows by app**: if 4 VS Code windows are open across 2 displays, all 4 appear as individual cards with display badges when multiple monitors are connected.
+  - Supports **Grid** (default), **Strip**, and **List** layouts, delayed display (default `80 ms`), scrolling for >8 windows, hover/click activation, arrow-key spatial navigation, and close/minimize buttons.
+  - **Per-window thumbnails** are included on macOS 14+ (optional Screen Recording permission via `ScreenCaptureKit`, memory-only bounded LRU cache) and GNOME Wayland (`Clutter.Clone` inside Shell). Without Screen Recording permission or on macOS 12–13, macOS degrades cleanly to crisp app icons.
+  - Release the held modifier to activate the selected window, or press `Esc` to cancel. (On Wayland compositors without the native Shell switcher popup, `Enter` also activates immediately.)
 - **Launcher search & actions**:
   - Open the `Windows` command (`win` exact unclaimed alias) or prefix with `:`
     (bare `:` lists MRU windows; `:query` searches by title and app name).
@@ -49,8 +50,9 @@ Leave any slot blank to unbind it.
 Keyriven **preserves OS and existing shortcuts**:
 
 - Conservative OS-reserved chords are refused (`Cmd+Tab`, `Cmd+Space`,
-  `Alt+Tab`, `Alt+F4`, `Alt+Space`, `Win+*`, `Super+Tab/Arrows/Space`,
+  `Alt+Tab` on Windows, `Alt+F4`, `Alt+Space`, `Win+*`, `Super+Tab/Arrows/Space`,
   `Ctrl+Alt+Delete`).
+- On **Linux** only, `Alt+Tab` can be explicitly opted in (`advancedSwitcher.optInAltTabLinux: true`). On GNOME Wayland, takeover modifies only the exact `Alt+Tab` / `Alt+Shift+Tab` accelerators in `org.gnome.desktop.wm.keybindings`, persists a minimal recovery journal storing only the **removed accelerators** (mode `0600`), and merge-restores them on disable/error so unrelated user edits and bindings like `Super+Tab` survive. macOS `Cmd+Tab` and Windows `Alt+Tab` remain reserved.
 - Collisions with Keyriven's launcher shortcut, duplicate window actions, and
   already-registered system/custom shortcuts are reported visibly as
   `Conflict` and skipped without overwriting anything.
@@ -62,10 +64,10 @@ Keyriven **preserves OS and existing shortcuts**:
 
 | Platform / session | Adapter | Status & setup |
 | --- | --- | --- |
-| **macOS** | Accessibility (`AXUIElement`) + `NSScreen` + Carbon `RegisterEventHotKey` | Requires user-granted **System Settings → Privacy & Security → Accessibility** (no Screen Recording needed). Without it, window operations report `permission_required` with setup guidance. |
-| **Windows** | Win32 (`EnumWindows`, `DwmGetWindowAttribute`, `GetDpiForMonitor`, `SetWindowPos`, `RegisterHotKey`) | Works on standard-integrity windows; elevated/UIPI windows cannot be controlled from a non-elevated process. Zero low-level keyboard hooks. |
-| **Linux X11** | Dynamic `libX11.so.6` EWMH + `xrandr --query` | Works without `wmctrl`/`xdotool`. Accounts for `_NET_FRAME_EXTENTS` and `_NET_WORKAREA`; installs an X11 error handler to survive stale targets. |
-| **Ubuntu GNOME Wayland** | Opt-in GNOME Shell extension (`keyriven-window-bridge@keyriven.github.io`) over session DBus | Without the extension, window ops are honestly disabled (`extension_required`). Install/enable the extension from `apps/desktop/gnome-shell-extension/keyriven-window-bridge@keyriven.github.io/` (supports GNOME Shell 45–50) and log out/in. Never uses `org.gnome.Shell.Eval` or Unsafe Mode. |
+| **macOS** | Accessibility (`AXUIElement`) + `NSScreen` + Carbon `RegisterEventHotKey` + optional `ScreenCaptureKit` (macOS 14+) | Requires user-granted **Accessibility** for window control. **Screen Recording** is optional for live per-window preview thumbnails (falls back cleanly to app icons when denied or on macOS 12–13). `Cmd+Tab` stays untouched. |
+| **Windows** | Win32 (`EnumWindows`, `DwmGetWindowAttribute`, `GetDpiForMonitor`, `SetWindowPos`, `RegisterHotKey`) | Unchanged in this release. Works on standard-integrity windows; elevated/UIPI windows cannot be controlled from a non-elevated process. Zero low-level keyboard hooks. |
+| **Linux X11** | Dynamic `libX11.so.6` EWMH + `xrandr --query` | Works without `wmctrl`/`xdotool`. Reports `_NET_WM_DESKTOP`, sticky windows, and `_NET_WM_STATE_FULLSCREEN`. |
+| **Ubuntu GNOME Wayland** | Opt-in GNOME Shell extension (`keyriven-window-bridge@keyriven.github.io` v2) over session DBus | Exports v2 `GetCapabilities`, `GetSwitcherSnapshot`, `ConfigureSwitcher`, `BeginSwitcher`, `CancelSwitcher`, `GetSwitcherStatus` (with v1 fallback) and renders a native `St`/`Clutter.Clone` live-preview switcher popup inside Shell (GNOME Shell 45–50). Optional reversible `Alt+Tab` takeover. Never uses `org.gnome.Shell.Eval` or Unsafe Mode. |
 | **Other Wayland compositors** | None yet | Honestly disabled (`unsupported`) with explanation; Wayland isolates clients unless a compositor-specific protocol/adapter exists. |
 
 ### Installing the optional GNOME Shell extension (Ubuntu GNOME Wayland)
@@ -82,13 +84,17 @@ Uninstall with `gnome-extensions disable keyriven-window-bridge@keyriven.github.
 
 ## Privacy & safety invariants
 
-- Window titles live strictly in transient memory; they are never written to
-  `usage.json`, `personalization.json`, `window-management.json`, logs, or AI
-  requests.
+- Window titles, typed switcher filters, and preview thumbnails live strictly in
+  transient memory; they are never written to `usage.json`,
+  `personalization.json`, `window-management.json`, logs, or AI requests.
+- On macOS, the bounded LRU thumbnail cache (default 64 MiB) is cleared on
+  screen lock, permission loss, feature disable, and app termination.
 - Keyriven excludes its own PID and window IDs from MRU lists, search results,
   and action targets.
 - Targets are validated against a fresh live snapshot before activation or
-  geometry updates so stale/closed windows cannot be acted upon.
+  geometry updates so stale/closed windows cannot be acted upon (if a selected
+  window closes before commit, Keyriven reports unavailable instead of focusing
+  a different window).
 - No shell command execution, event taps, low-level keyboard hooks, or
   `org.gnome.Shell.Eval` are used.
 
@@ -96,9 +102,10 @@ Uninstall with `gnome-extensions disable keyriven-window-bridge@keyriven.github.
 
 Out of scope for this release:
 
-- Live window thumbnail previews
 - Saved workspace/window layouts
 - Automatic per-app/per-display placement rules
+- Windows preview-switcher redesign (Windows remains strictly unchanged)
+- macOS `Cmd+Tab` takeover or private SkyLight/Space APIs
 
 ## Verification limits
 

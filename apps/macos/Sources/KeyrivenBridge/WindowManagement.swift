@@ -55,6 +55,13 @@ public struct CoreWindowInfo: Codable, Equatable, Identifiable {
     public var closable: Bool
     public var minimizable: Bool
     public var isSelf: Bool
+    public var appId: String?
+    public var workspaceIds: [String]?
+    public var onAllWorkspaces: Bool?
+    public var hidden: Bool?
+    public var fullscreen: Bool?
+    public var windowKind: String?
+    public var displayName: String?
 
     public init(
         id: String,
@@ -70,7 +77,14 @@ public struct CoreWindowInfo: Codable, Equatable, Identifiable {
         resizable: Bool = true,
         closable: Bool = true,
         minimizable: Bool = true,
-        isSelf: Bool = false
+        isSelf: Bool = false,
+        appId: String? = nil,
+        workspaceIds: [String]? = nil,
+        onAllWorkspaces: Bool? = nil,
+        hidden: Bool? = nil,
+        fullscreen: Bool? = nil,
+        windowKind: String? = nil,
+        displayName: String? = nil
     ) {
         self.id = id
         self.pid = pid
@@ -86,6 +100,13 @@ public struct CoreWindowInfo: Codable, Equatable, Identifiable {
         self.closable = closable
         self.minimizable = minimizable
         self.isSelf = isSelf
+        self.appId = appId
+        self.workspaceIds = workspaceIds
+        self.onAllWorkspaces = onAllWorkspaces
+        self.hidden = hidden
+        self.fullscreen = fullscreen
+        self.windowKind = windowKind
+        self.displayName = displayName
     }
 }
 
@@ -96,6 +117,8 @@ public struct CoreWindowSnapshot: Codable, Equatable {
     public var selfPid: UInt32?
     public var selfWindowIds: [String]
     public var physicalCoordinates: Bool
+    public var activeWorkspaceIds: [String]?
+    public var activeMonitorId: String?
 
     public init(
         windows: [CoreWindowInfo],
@@ -103,7 +126,9 @@ public struct CoreWindowSnapshot: Codable, Equatable {
         activeWindowId: String? = nil,
         selfPid: UInt32? = nil,
         selfWindowIds: [String] = [],
-        physicalCoordinates: Bool = false
+        physicalCoordinates: Bool = false,
+        activeWorkspaceIds: [String]? = nil,
+        activeMonitorId: String? = nil
     ) {
         self.windows = windows
         self.monitors = monitors
@@ -111,6 +136,42 @@ public struct CoreWindowSnapshot: Codable, Equatable {
         self.selfPid = selfPid
         self.selfWindowIds = selfWindowIds
         self.physicalCoordinates = physicalCoordinates
+        self.activeWorkspaceIds = activeWorkspaceIds
+        self.activeMonitorId = activeMonitorId
+    }
+}
+
+public struct CoreAdvancedSwitcherSettings: Codable, Equatable {
+    public var layout: String
+    public var showPreviews: Bool
+    public var showDisplayBadges: Bool
+    public var showDelayMs: UInt32
+    public var includeHidden: Bool
+    public var includeFullscreen: Bool
+    public var excludedApps: [String]
+    public var maxPreviewCacheMb: UInt32
+    public var optInAltTabLinux: Bool
+
+    public init(
+        layout: String = "grid",
+        showPreviews: Bool = true,
+        showDisplayBadges: Bool = true,
+        showDelayMs: UInt32 = 80,
+        includeHidden: Bool = true,
+        includeFullscreen: Bool = true,
+        excludedApps: [String] = [],
+        maxPreviewCacheMb: UInt32 = 64,
+        optInAltTabLinux: Bool = false
+    ) {
+        self.layout = layout
+        self.showPreviews = showPreviews
+        self.showDisplayBadges = showDisplayBadges
+        self.showDelayMs = showDelayMs
+        self.includeHidden = includeHidden
+        self.includeFullscreen = includeFullscreen
+        self.excludedApps = excludedApps
+        self.maxPreviewCacheMb = maxPreviewCacheMb
+        self.optInAltTabLinux = optInAltTabLinux
     }
 }
 
@@ -118,15 +179,18 @@ public struct CoreWindowSettings: Codable, Equatable {
     public var enabled: Bool
     public var shortcuts: [String: String]
     public var includeMinimizedInSwitcher: Bool
+    public var advancedSwitcher: CoreAdvancedSwitcherSettings?
 
     public init(
         enabled: Bool = false,
         shortcuts: [String: String] = [:],
-        includeMinimizedInSwitcher: Bool = true
+        includeMinimizedInSwitcher: Bool = true,
+        advancedSwitcher: CoreAdvancedSwitcherSettings? = CoreAdvancedSwitcherSettings()
     ) {
         self.enabled = enabled
         self.shortcuts = shortcuts
         self.includeMinimizedInSwitcher = includeMinimizedInSwitcher
+        self.advancedSwitcher = advancedSwitcher
     }
 }
 
@@ -285,6 +349,8 @@ private struct WmPlatformPayload: Encodable {
 private struct WmCapabilitiesRequestPayload: Encodable {
     let platform: String
     let accessibilityGranted: Bool
+    let screenRecordingGranted: Bool
+    let screenCaptureApiAvailable: Bool
 }
 
 private struct WmPlanShortcutsPayload: Encodable {
@@ -301,6 +367,11 @@ private struct WmPlanActionPayload: Encodable {
 private struct WmSwitcherPayload: Encodable {
     let op: String
     let reverse: Bool
+    let windowId: String?
+    let direction: String?
+    let columns: Int?
+    let query: String?
+    let action: String?
 }
 
 private struct WmSearchPayload: Encodable {
@@ -347,9 +418,19 @@ extension KeyrivenCore {
         return saved
     }
 
-    public func wmSetCapabilities(platform: String = "macos", accessibilityGranted: Bool) throws -> CoreCapabilityReport {
+    public func wmSetCapabilities(
+        platform: String = "macos",
+        accessibilityGranted: Bool,
+        screenRecordingGranted: Bool = false,
+        screenCaptureApiAvailable: Bool = true
+    ) throws -> CoreCapabilityReport {
         let json = try Self.encodeJSON(
-            WmCapabilitiesRequestPayload(platform: platform, accessibilityGranted: accessibilityGranted)
+            WmCapabilitiesRequestPayload(
+                platform: platform,
+                accessibilityGranted: accessibilityGranted,
+                screenRecordingGranted: screenRecordingGranted,
+                screenCaptureApiAvailable: screenCaptureApiAvailable
+            )
         )
         let envelope: WmCapabilitiesEnvelope = try json.withCString { ptr in
             try decodeCString(withRawHandle { keyriven_core_wm_capabilities($0, ptr) }, call: "wm_capabilities")
@@ -400,8 +481,26 @@ extension KeyrivenCore {
         return plan
     }
 
-    public func wmSwitcher(op: String, reverse: Bool = false) throws -> (view: CoreSwitcherView?, decision: CoreSwitcherDecision?) {
-        let json = try Self.encodeJSON(WmSwitcherPayload(op: op, reverse: reverse))
+    public func wmSwitcher(
+        op: String,
+        reverse: Bool = false,
+        windowId: String? = nil,
+        direction: String? = nil,
+        columns: Int? = nil,
+        query: String? = nil,
+        action: String? = nil
+    ) throws -> (view: CoreSwitcherView?, decision: CoreSwitcherDecision?) {
+        let json = try Self.encodeJSON(
+            WmSwitcherPayload(
+                op: op,
+                reverse: reverse,
+                windowId: windowId,
+                direction: direction,
+                columns: columns,
+                query: query,
+                action: action
+            )
+        )
         let envelope: WmSwitcherEnvelope = try json.withCString { ptr in
             try decodeCString(withRawHandle { keyriven_core_wm_switcher($0, ptr) }, call: "wm_switcher")
         }
@@ -409,6 +508,47 @@ extension KeyrivenCore {
             throw KeyrivenAiFailure(envelope.error ?? "Window switcher failed")
         }
         return (envelope.view, envelope.decision)
+    }
+
+    public func wmObserveFocus(windowId: String) throws {
+        _ = try wmSwitcher(op: "observe_focus", windowId: windowId)
+    }
+
+    public func wmSwitcherSync() throws -> CoreSwitcherView? {
+        try wmSwitcher(op: "sync").view
+    }
+
+    public func wmSwitcherSelect(windowId: String) throws -> CoreSwitcherView? {
+        try wmSwitcher(op: "select", windowId: windowId).view
+    }
+
+    public func wmSwitcherNavigate(direction: String, columns: Int) throws -> CoreSwitcherView? {
+        try wmSwitcher(op: "navigate", direction: direction, columns: columns).view
+    }
+
+    public func wmSwitcherFilter(query: String) throws -> CoreSwitcherView? {
+        try wmSwitcher(op: "filter", query: query).view
+    }
+
+    public func wmSwitcherAction(action: String, windowId: String? = nil) throws -> CoreWindowCommandPlan {
+        let json = try Self.encodeJSON(
+            WmSwitcherPayload(
+                op: "action",
+                reverse: false,
+                windowId: windowId,
+                direction: nil,
+                columns: nil,
+                query: nil,
+                action: action
+            )
+        )
+        let envelope: WmPlanActionEnvelope = try json.withCString { ptr in
+            try decodeCString(withRawHandle { keyriven_core_wm_switcher($0, ptr) }, call: "wm_switcher_action")
+        }
+        guard envelope.ok, let plan = envelope.plan else {
+            throw KeyrivenAiFailure(envelope.error ?? "Switcher action failed")
+        }
+        return plan
     }
 
     public func wmContextActions(windowId: String) throws -> [CoreWindowContextAction] {

@@ -1,7 +1,7 @@
 {
   "uuid": "keyriven-window-bridge@keyriven.github.io",
   "name": "Keyriven Window Bridge",
-  "description": "Optional, opt-in DBus bridge allowing Keyriven to list, focus, snap, minimize, close, and move windows on GNOME Wayland without Shell.Eval. Window titles stay strictly local in memory and are never logged or stored.",
+  "description": "Optional, opt-in DBus bridge and native AltTab-style live-preview window switcher for GNOME Wayland (without Shell.Eval). Window titles and previews stay strictly local in memory and are never logged, persisted, or transmitted.",
   "url": "https://github.com/NullKindLabs/keyriven",
   "shell-version": [
     "45",
@@ -11,5 +11,5 @@
     "49",
     "50"
   ],
-  "version": 1
+  "version": 2
 }

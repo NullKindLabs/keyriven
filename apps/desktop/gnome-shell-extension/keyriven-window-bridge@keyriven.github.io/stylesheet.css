@@ -1,0 +1,78 @@
+/* Keyriven Window Bridge — Native GNOME Shell AltTab-style switcher styling */
+
+.keyriven-switcher-popup {
+    background-color: rgba(24, 24, 28, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 16px;
+    padding: 16px;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.52);
+}
+
+.keyriven-switcher-scroll {
+    padding: 2px;
+}
+
+.keyriven-switcher-row {
+    spacing: 10px;
+    margin-bottom: 10px;
+}
+
+.keyriven-switcher-card {
+    background-color: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 10px;
+    padding: 8px;
+}
+
+.keyriven-switcher-card:hover {
+    background-color: rgba(255, 255, 255, 0.09);
+    border-color: rgba(255, 255, 255, 0.22);
+}
+
+.keyriven-switcher-card-selected {
+    background-color: rgba(88, 146, 255, 0.22);
+    border: 2px solid rgba(110, 168, 255, 0.92);
+}
+
+.keyriven-switcher-card-inner {
+    spacing: 6px;
+}
+
+.keyriven-switcher-preview {
+    background-color: rgba(0, 0, 0, 0.28);
+    border-radius: 6px;
+    min-width: 188px;
+    min-height: 112px;
+    text-align: center;
+}
+
+.keyriven-layout-list .keyriven-switcher-preview {
+    min-width: 56px;
+    min-height: 36px;
+}
+
+.keyriven-switcher-meta {
+    spacing: 2px;
+}
+
+.keyriven-switcher-title-row {
+    spacing: 6px;
+}
+
+.keyriven-switcher-title {
+    color: #f3f4f6;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.keyriven-switcher-subtitle {
+    color: rgba(229, 231, 235, 0.68);
+    font-size: 10.5px;
+}
+
+.keyriven-switcher-hint {
+    color: rgba(229, 231, 235, 0.62);
+    font-size: 11px;
+    text-align: center;
+    padding-top: 6px;
+}
